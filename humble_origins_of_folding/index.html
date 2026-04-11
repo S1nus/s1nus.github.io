@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en-us">
+
+<head>
+  <meta http-equiv="X-Clacks-Overhead" content="GNU Terry Pratchett" />
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>The Humble Origins of Folding Schemes | cnode.phd</title>
+<meta name="title" content="The Humble Origins of Folding Schemes" />
+<meta name="description" content="How idiotically-simple constructions evolved into state-of-the-art ZK tech" />
+<meta name="keywords" content="" />
+
+
+<meta property="og:url" content="https://cnode.phd/humble_origins_of_folding/">
+  <meta property="og:site_name" content="cnode.phd">
+  <meta property="og:title" content="The Humble Origins of Folding Schemes">
+  <meta property="og:description" content="How idiotically-simple constructions evolved into state-of-the-art ZK tech">
+  <meta property="og:locale" content="en_us">
+  <meta property="og:type" content="article">
+    <meta property="article:published_time" content="2026-04-06T00:00:00+00:00">
+    <meta property="article:modified_time" content="2026-04-06T00:00:00+00:00">
+    <meta property="og:image" content="https://cnode.phd/images/share.png">
+
+
+
+
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://cnode.phd/images/share.png">
+  <meta name="twitter:title" content="The Humble Origins of Folding Schemes">
+  <meta name="twitter:description" content="How idiotically-simple constructions evolved into state-of-the-art ZK tech">
+
+
+
+
+  <meta itemprop="name" content="The Humble Origins of Folding Schemes">
+  <meta itemprop="description" content="How idiotically-simple constructions evolved into state-of-the-art ZK tech">
+  <meta itemprop="datePublished" content="2026-04-06T00:00:00+00:00">
+  <meta itemprop="dateModified" content="2026-04-06T00:00:00+00:00">
+  <meta itemprop="wordCount" content="871">
+  <meta itemprop="image" content="https://cnode.phd/images/share.png">
+<meta name="referrer" content="no-referrer-when-downgrade" />
+
+  <style>
+  :root {
+      --width: 720px;
+      --font-main: Verdana, sans-serif;
+      --font-secondary: Verdana, sans-serif;
+      --font-scale: 1em;
+      --background-color: #fff;
+      --heading-color: #222;
+      --text-color: #444;
+      --link-color: #3273dc;
+      --visited-color:  #8b6fcb;
+      --code-background-color: #f2f2f2;
+      --code-color: #222;
+      --blockquote-color: #222;
+  }
+
+  @media (prefers-color-scheme: dark) {
+      :root {
+          --background-color: #111813;
+          --heading-color: #90ea89;
+          --text-color: #90ea89;
+          --link-color: #8cc2dd;
+          --visited-color:  #8b6fcb;
+          --code-background-color: #000;
+          --code-color: #ddd;
+          --blockquote-color: #ccc;
+      }
+  }
+
+  body {
+      font-family: var(--font-secondary);
+      font-size: var(--font-scale);
+      margin: auto;
+      padding: 20px;
+      max-width: var(--width);
+      text-align: left;
+      background-color: var(--background-color);
+      word-wrap: break-word;
+      overflow-wrap: break-word;
+      line-height: 1.5;
+      color: var(--text-color);
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+      font-family: var(--font-main);
+      color: var(--heading-color);
+  }
+
+  a {
+      color: var(--link-color);
+      cursor: pointer;
+      text-decoration: none;
+  }
+
+  a:hover {
+      text-decoration: underline;
+  }
+
+  nav a {
+      margin-right: 8px;
+  }
+
+  strong, b {
+      color: var(--heading-color);
+  }
+
+  button {
+      margin: 0;
+      cursor: pointer;
+  }
+
+  time {
+   	font-family: monospace;
+    	font-style: normal;
+    	font-size: 15px;
+  }
+
+  main {
+      line-height: 1.6;
+  }
+
+  table {
+      width: 100%;
+  }
+
+  hr {
+      border: 0;
+      border-top: 1px dashed;
+  }
+
+  img {
+      max-width: 100%;
+  }
+
+  code {
+      font-family: monospace;
+      padding: 2px;
+      background-color: var(--code-background-color);
+      color: var(--code-color);
+      border-radius: 3px;
+  }
+
+  blockquote {
+      border-left: 1px solid #999;
+      color: var(--code-color);
+      padding-left: 20px;
+      font-style: italic;
+  }
+
+  footer {
+      padding: 25px 0;
+      text-align: center;
+  }
+
+  .title:hover {
+      text-decoration: none;
+  }
+
+  .title h1 {
+      font-size: 1.5em;
+  }
+
+  .inline {
+      width: auto !important;
+  }
+
+  .highlight, .code {
+      padding: 1px 15px;
+      background-color: var(--code-background-color);
+      color: var(--code-color);
+      border-radius: 3px;
+      margin-block-start: 1em;
+      margin-block-end: 1em;
+      overflow-x: auto;
+  }
+
+   
+  ul.blog-posts {
+      list-style-type: none;
+      padding: unset;
+  }
+
+  ul.blog-posts li {
+      display: flex;
+  }
+
+  ul.blog-posts li span {
+      flex: 0 0 130px;
+  }
+
+  ul.blog-posts li a:visited {
+      color: var(--visited-color);
+  }
+</style>
+<style>
+    :root {
+        --font-scale: 1.3em;
+    }
+  .title {
+    display: flex;
+    align-items: center;
+     
+    gap: 0.5rem;
+    text-decoration: none;
+  }
+  
+  .logo {
+    height: 2rem;
+    width: auto;
+  }
+</style> 
+  <link
+  rel="stylesheet"
+  href="https://cdn.jsdelivr.net/npm/katex@0.16.25/dist/katex.min.css"
+  integrity="sha384-WcoG4HRXMzYzfCgiyfrySxx90XSl2rxY5mnVY5TwtWE6KLrArNKn0T/mOgNL0Mmi"
+  crossorigin="anonymous"
+>
+<script
+  defer
+  src="https://cdn.jsdelivr.net/npm/katex@0.16.25/dist/katex.min.js"
+  integrity="sha384-J+9dG2KMoiR9hqcFao0IBLwxt6zpcyN68IgwzsCSkbreXUjmNVRhPFTssqdSGjwQ"
+  crossorigin="anonymous">
+</script>
+<script
+  defer
+  src="https://cdn.jsdelivr.net/npm/katex@0.16.25/dist/contrib/auto-render.min.js"
+  integrity="sha384-hCXGrW6PitJEwbkoStFjeJxv+fSOOQKOPbJxSfM6G5sWZjAyWhXiTIIAmQqnlLlh"
+  crossorigin="anonymous">
+</script>
+<script>
+  document.addEventListener("DOMContentLoaded", function() {
+    renderMathInElement(document.body, {
+      delimiters: [
+        {left: '\\[', right: '\\]', display: true},   
+        {left: '$$', right: '$$', display: true},     
+        {left: '$', right: '$', display: false},      
+        {left: '\\(', right: '\\)', display: false},  
+      ],
+      throwOnError : false
+    });
+  });
+</script>
+  
+</head>
+
+<body>
+  <header><a href="/" class="title">
+  <img src="/images/logo_white.png" alt="logo" class="logo" style="width: 80px; height: 80px;">
+  <h2>cnode.phd</h2>
+</a></header>
+  <main>
+
+<content>
+  <h1 id="folding-schemes">Folding Schemes:</h1>
+<h2 id="from-simple-to-complex-and-back-again">From simple to complex and back again</h2>
+<p>The year I first read about <a href="https://eprint.iacr.org/2019/1021.pdf">Halo</a>  was 2020. The ZCash team had generated a lot of <a href="https://forum.zcashcommunity.com/t/announcing-halo-recursive-proof-composition-without-a-trusted-setup/34938">buzz</a> for developing a breakthrough in cryptography. Most of the chatter in media and marketing presented it as a step towards removing ZCash&rsquo;s <em>trusted setup</em>; an often eyebrow-raising aspect of its trust-assumptions.</p>
+<p>As a privacy coin enthusiast but not (yet) a cryptographic engineer, I attempted to read the paper to figure out what it was about, armed with the &ldquo;ELI5&rdquo; explanation of zkSNARKs. No surprise, it was quite difficult to read without much background knowledge in cryptography.</p>
+<p>Nevertheless, the main idea came across: this breakthrough was not just about eliminating trusted setups, it was about an optimization to something called <em>recursive proofs</em>: a powerful primitive that unlocks major scaling breakthroughs for ZK.</p>
+<p>Over the next few years I fell deeper into the rabbit hole, learning ZK from industry colleagues as I matured as a blockchain engineer.</p>
+<p>Come 2023, everyone returned from <a href="https://www.palladiummag.com/2023/10/06/why-i-built-zuzalu/">Zuzalu</a> raving about something called <a href="https://github.com/lurk-lab/awesome-folding"><em>folding schemes</em></a>, which I came to understand after a series of conference talks and conversations with experienced pros. Like Halo, it&rsquo;s a powerful optimization to recursive proof composition, and quite simple to understand. No wonder why so many practicioners were captivated by it; &ldquo;simple but powerful&rdquo; has a draw.</p>
+<p>Many of the talks and lectures on folding schemes referenced Halo, describing it as an essential stepping stone in the lineage. So I attempted to revisit the Halo paper after learning about folding schemes, hoping to understand the connection.</p>
+<p>Still, I struggled to make sense of the math or see the connection between the two concepts, aside from the superficial similarity. Why was everyone calling Halo a predecessor to folding?</p>
+<p><img src="/images/gymnastics.jpg" alt="Halo vs Folding"></p>
+<p>What I learned is that it&rsquo;s a classic example of simplicity and beauty arising from iteration in engineering, and a great story of how a powerful piece of technology evolved over time.</p>
+<p><img src="/images/raptorengines.jpg" alt="raptor engines"></p>
+<h1 id="on-cultivating-mathematical-creativity">On Cultivating Mathematical Creativity</h1>
+<p>I was reminded about the tendency for for math and science teachers to reference the names of historical figures. Gauss, Lagrange, L’Hopital, and Leibniz come to mind. As a bored student sitting in the classroom, I didn’t understand the purpose of my teachers’ constant name-dropping, but now as an aspiring cryptographic engineer, it clicks. Learning math and science topics implies learning the history of the idea, and how it develops over time. This is why cryptography papers are dotted with references to older papers.</p>
+<p>We&rsquo;re focusing on the ancestry and offspring of Halo. One can follow a chain of citations going back at least as far as the 1990s, or 1980s. I wondered if I needed to go back to Alan Turing, or perhaps to the ancient Greeks be satisfied. I concluded no- you don’t need to go back to the Ancient Greeks, but it helps to go back far enough to something simple enough that you could have maybe invented yourself.</p>
+<p>This turned out to be 2016, so I revisited the summer of Pokemon Go, Lil Yachty, and Kanye West’s <em>Life of Pablo</em> era. The authors of Bootle16 (see my <a href="../demystifying_formal_zksnark_jargon">last blog post</a>) do a fantastic job not only explaining their innovation, but the thought process behind their discoveries!</p>
+<p>The lineage developed like this:</p>
+<p><strong><a href="https://eprint.iacr.org/2016/263">Bootle16</a> (2016)</strong>:</p>
+<ol>
+<li>Researchers were interested in efficient ZKPs with ordinary elliptic curves (no fancy-shmancy pairings)</li>
+<li>They intuited that ZKP constructions usually follow from polynomial commitment schemes, so they started by building efficient PCS using ordinary elliptic curves.</li>
+<li>They design an IOP for arithmetic circuits using their newly-developed PCS</li>
+<li>They observed that the IOP involves proving a claim with a specific &ldquo;inner product&rdquo; structure, reminiscent of a scheme from an older cryptography paper about <em>verifiable shuffles</em>.</li>
+<li>They basically scrapped their lovely PCS, realizing the inner product argument inspired by the verifiable shuffle paper better suits the use-case.</li>
+</ol>
+<p><strong><a href="https://eprint.iacr.org/2017/1066">Bulletproofs</a> (2017)</strong>:</p>
+<ol>
+<li>Now that ZKP research motivates a renewed interest in inner product arguments, researchers revisited the construction and came up with straightforward optimizations.</li>
+<li>Among the optimizations were batch verification, and aggregation for statements of a certain form.</li>
+</ol>
+<p><strong><a href="https://eprint.iacr.org/2019/1021.pdf">Halo</a> (2019)</strong>:</p>
+<ol>
+<li>Researchers attempted to construct <em>recursive ZK proofs</em> using techniques inspired from <em>bulletproofs</em></li>
+<li>Realized several optimizations are applicable</li>
+<li>Realized that linear verifier work from the recursion circuit can be deferred to the verifier and batched, preventing deferred verifications from piling up.</li>
+<li>Amazingly, this efficient recursive proof construction happens to not require a trusted setup</li>
+</ol>
+<p><strong><a href="https://eprint.iacr.org/2020/499">BCMS20</a> (2020)</strong>:</p>
+<ol>
+<li>A follow-up paper to Halo focuses on formalizing the construction, and reframing it from a <em>recursive proof composition</em> technique, into an &ldquo;<em>accumulation</em>&rdquo; technique.</li>
+<li>While it appears to be superficial semantic framing, it leads to new insights that inspire the next breakthrough</li>
+</ol>
+<p><strong><a href="https://eprint.iacr.org/2020/1618">Split-Accumulation</a> (2020)</strong>:</p>
+<ol>
+<li>Finally, we arrive at the original description of what is often known as folding schemes.</li>
+</ol>
+<p><strong>Future Works (Nova, etc)</strong>:</p>
+<ul>
+<li>After Split-Accumulation, many folding-related papers came out, see <a href="https://github.com/lurk-lab/awesome-folding">awesome-folding</a>.</li>
+</ul>
+<h2 id="conclusion">Conclusion</h2>
+<p>I&rsquo;ve been re-writing this post for four months and my blog needed content. I drafted more-technical posts on how to construct a PCS from pedersen commitments, how to re-invent the IOP from first principles, and how to notice the same observations that the researchers noticed. However, I was not satisfied with any of the technical writing and this blog was taking too long, hope you enjoyed!</p>
+
+</content>
+<p>
+  
+</p>
+
+  </main>
+  <footer>
+</footer>  
+</body>
+
+</html> 

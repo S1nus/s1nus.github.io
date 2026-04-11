@@ -7,8 +7,15 @@
     <generator>Hugo</generator>
     <language>en-us</language>
     <copyright>Copyright © 2025, colludingnode</copyright>
-    <lastBuildDate>Mon, 01 Dec 2025 00:00:00 +0000</lastBuildDate>
+    <lastBuildDate>Mon, 06 Apr 2026 00:00:00 +0000</lastBuildDate>
     <atom:link href="https://cnode.phd/index.xml" rel="self" type="application/rss+xml" />
+    <item>
+      <title>The Humble Origins of Folding Schemes</title>
+      <link>https://cnode.phd/humble_origins_of_folding/</link>
+      <pubDate>Mon, 06 Apr 2026 00:00:00 +0000</pubDate>
+      <guid>https://cnode.phd/humble_origins_of_folding/</guid>
+      <description>&lt;h1 id=&#34;folding-schemes&#34;&gt;Folding Schemes:&lt;/h1&gt;&#xA;&lt;h2 id=&#34;from-simple-to-complex-and-back-again&#34;&gt;From simple to complex and back again&lt;/h2&gt;&#xA;&lt;p&gt;The year I first read about &lt;a href=&#34;https://eprint.iacr.org/2019/1021.pdf&#34;&gt;Halo&lt;/a&gt;  was 2020. The ZCash team had generated a lot of &lt;a href=&#34;https://forum.zcashcommunity.com/t/announcing-halo-recursive-proof-composition-without-a-trusted-setup/34938&#34;&gt;buzz&lt;/a&gt; for developing a breakthrough in cryptography. Most of the chatter in media and marketing presented it as a step towards removing ZCash&amp;rsquo;s &lt;em&gt;trusted setup&lt;/em&gt;; an often eyebrow-raising aspect of its trust-assumptions.&lt;/p&gt;&#xA;&lt;p&gt;As a privacy coin enthusiast but not (yet) a cryptographic engineer, I attempted to read the paper to figure out what it was about, armed with the &amp;ldquo;ELI5&amp;rdquo; explanation of zkSNARKs. No surprise, it was quite difficult to read without much background knowledge in cryptography.&lt;/p&gt;</description>
+    </item>
     <item>
       <title>Learning how to read zkSNARK papers</title>
       <link>https://cnode.phd/demystifying_formal_zksnark_jargon/</link>
