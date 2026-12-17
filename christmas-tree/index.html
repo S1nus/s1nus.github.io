@@ -11,73 +11,120 @@
 </head>
 <body>
 <script type="module">
-// ===== platform stand-in =====
-// Stand-ins for the two things the hosted version got from its platform:
-// "cloudflare:workers" (DurableObject) and "capnweb" (RpcTarget). The tree is
-// saved in this browser's localStorage instead of in a Durable Object.
-const STORAGE_PREFIX = "christmas-tree:";
+// ===== link.js =====
+// The tree lives on a server shared by everybody who has the page open (see
+// server/ in the christmas-tree folder). This is the page's end of the
+// connection. Add ?server=ws://localhost:8787/ws to the page's address to use
+// another server.
+const SERVER_URL = new URLSearchParams(location.search).get("server") || "wss://52.90.146.196/ws";
 
-if (!crypto.randomUUID) {
-  crypto.randomUUID = () =>
-    Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-}
+const CONNECT_TIMEOUT = 8000; // ms to wait for the server's welcome
 
-class DurableObject {
-  constructor(ctx, env) {
-    this.ctx = ctx;
-    this.env = env;
+class Link {
+  // `app` gets: welcome(msg), receiveState(msg), receivePlayers(msg),
+  // receiveFx(msg) and setConnection("connecting" | "online" | "offline").
+  constructor(url, app) {
+    this.url = url;
+    this.app = app;
+    this.ws = null;
+    this.open = false;
+    this.calls = new Map();
+    this.nextCall = 1;
+    this.retry = 1000;
+    this.connect();
   }
-}
 
-class RpcTarget {}
-
-const storage = {
-  async get(key) {
+  connect() {
+    let ws;
     try {
-      const raw = localStorage.getItem(STORAGE_PREFIX + key);
-      return raw === null ? undefined : JSON.parse(raw);
-    } catch {
-      return undefined; // unreadable save: start with a fresh tree
-    }
-  },
-  async put(key, value) {
-    try {
-      localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
+      ws = new WebSocket(this.url);
     } catch (err) {
-      console.warn("Could not save the tree:", err);
+      console.error(err);
+      this.reconnect();
+      return;
     }
-  },
-};
+    this.ws = ws;
+    // A server behind a firewall never answers at all, and the browser can wait
+    // a minute or more before it gives up: give up sooner, and say so.
+    const giveUp = setTimeout(() => {
+      if (this.ws !== ws || this.open) return;
+      this.ws = null;
+      ws.close();
+      this.reconnect();
+    }, CONNECT_TIMEOUT);
+    ws.onopen = () => {
+      // Ask for the colour this tab had before, so a refresh keeps it.
+      let color = -1;
+      try {
+        color = Number(sessionStorage.getItem("christmas-tree:color") ?? -1);
+      } catch {
+        // No storage in this view: any colour will do.
+      }
+      ws.send(JSON.stringify({ t: "hello", color: Number.isInteger(color) ? color : -1 }));
+    };
+    ws.onmessage = (e) => {
+      let msg;
+      try {
+        msg = JSON.parse(e.data);
+      } catch {
+        return;
+      }
+      this.receive(msg);
+    };
+    ws.onclose = () => {
+      clearTimeout(giveUp);
+      if (this.ws !== ws) return;
+      this.open = false;
+      for (const call of this.calls.values()) call.reject(new Error("disconnected"));
+      this.calls.clear();
+      this.reconnect();
+    };
+  }
 
-// Calls the Gadget class directly, copying values on the way through as the
-// RPC layer did, so the client never shares objects with the "server".
-function connect(Gadget) {
-  const gadget = new Gadget({ storage }, {});
+  reconnect() {
+    this.app.setConnection("offline");
+    setTimeout(() => this.connect(), this.retry);
+    this.retry = Math.min(this.retry * 2, 15000);
+  }
 
-  // Keep several open tabs in step with each other.
-  window.addEventListener("storage", (e) => {
-    if (e.key !== STORAGE_PREFIX + "state" || !e.newValue) return;
-    gadget.state = JSON.parse(e.newValue);
-    for (const cb of gadget.subscribers) cb.update(gadget.state);
-  });
+  receive(msg) {
+    if (msg.t === "welcome") {
+      this.open = true;
+      this.retry = 1000;
+      try {
+        sessionStorage.setItem("christmas-tree:color", String(msg.colorIndex));
+      } catch {
+        // As above.
+      }
+      this.app.welcome(msg);
+      this.app.setConnection("online");
+    } else if (msg.t === "ret") {
+      const call = this.calls.get(msg.id);
+      if (!call) return;
+      this.calls.delete(msg.id);
+      if (msg.error) call.reject(new Error(msg.error));
+      else call.resolve(msg);
+    } else if (msg.t === "state") {
+      this.app.receiveState(msg);
+    } else if (msg.t === "players") {
+      this.app.receivePlayers(msg);
+    } else if (msg.t === "fx") {
+      this.app.receiveFx(msg);
+    }
+  }
 
-  const call = (name) => async (...args) => structuredClone(await gadget[name](...args));
-  return {
-    getState: call("getState"),
-    place: call("place"),
-    movePlaced: call("movePlaced"),
-    remove: call("remove"),
-    clearTree: call("clearTree"),
-    shuffle: call("shuffle"),
-    subscribe(target) {
-      const stub = {
-        dup: () => stub,
-        onRpcBroken() {},
-        update: async (state) => target.update(structuredClone(state)),
-      };
-      return gadget.subscribe(stub);
-    },
-  };
+  // Changes the tree. Resolves to { value, rev } once the server has done it.
+  call(name, ...args) {
+    if (!this.open) return Promise.reject(new Error("not connected"));
+    const id = this.nextCall++;
+    this.ws.send(JSON.stringify({ t: "call", id, name, args }));
+    return new Promise((resolve, reject) => this.calls.set(id, { resolve, reject }));
+  }
+
+  // Fire and forget; skipped while the connection is backed up.
+  send(msg) {
+    if (this.open && this.ws.bufferedAmount < 64 * 1024) this.ws.send(JSON.stringify(msg));
+  }
 }
 
 // ===== ornaments.js =====
@@ -483,6 +530,8 @@ class GunSounds {
     // Set when the browser refuses to play: audio is blocked in this frame.
     this.blocked = false;
     this.clips = null;
+    // Loudness of the sound being made, 0..1: other people's guns are quieter.
+    this.level = 1;
   }
 
   // Safe to call as often as you like; call it from a pointerdown or a click.
@@ -542,8 +591,9 @@ class GunSounds {
   // --- The noises -------------------------------------------------------
 
   // One shot: crack, thump, tail.
-  shot() {
+  shot(level = 1) {
     if (this.muted) return;
+    this.level = level;
     if (this.webAudioReady()) {
       const ctx = this.ctx;
       const t = ctx.currentTime + 0.001;
@@ -554,12 +604,13 @@ class GunSounds {
       return;
     }
     const variants = this.mediaClips().shot;
-    this.playClip(variants[Math.floor(Math.random() * variants.length)], 0.5);
+    this.playClip(variants[Math.floor(Math.random() * variants.length)], 0.5 * level);
   }
 
   // One ak47 round: the same layers as shot(), but heavier and with a longer tail.
-  rifleShot() {
+  rifleShot(level = 1) {
     if (this.muted) return;
+    this.level = level;
     if (this.webAudioReady()) {
       const t = this.ctx.currentTime + 0.001;
       const pitch = 0.92 + Math.random() * 0.16;
@@ -570,35 +621,38 @@ class GunSounds {
       return;
     }
     const variants = this.mediaClips().rifleShot;
-    this.playClip(variants[Math.floor(Math.random() * variants.length)], 0.6);
+    this.playClip(variants[Math.floor(Math.random() * variants.length)], 0.6 * level);
   }
 
   // One beat of the ak47 reload: "magOut", "magIn" or "bolt".
-  clack(name) {
+  clack(name, level = 1) {
     if (this.muted) return;
+    this.level = level;
     if (this.webAudioReady()) {
       const t = this.ctx.currentTime + 0.001;
       for (const [at, freq, dur, gain] of CLACKS[name]) this.tick(t + at, { freq, gain, dur });
       return;
     }
-    this.playClip(this.mediaClips()[name], 0.5);
+    this.playClip(this.mediaClips()[name], 0.5 * level);
   }
 
   // The trigger pulled with nothing loaded: hammer, then the empty chamber.
-  dryClick() {
+  dryClick(level = 1) {
     if (this.muted) return;
+    this.level = level;
     if (this.webAudioReady()) {
       const t = this.ctx.currentTime + 0.001;
       this.tick(t, { freq: 2400, gain: 0.16, dur: 0.03 });
       this.tick(t + 0.055, { freq: 1500, gain: 0.1, dur: 0.035 });
       return;
     }
-    this.playClip(this.mediaClips().dryClick, 0.45);
+    this.playClip(this.mediaClips().dryClick, 0.45 * level);
   }
 
   // Shuffle pressed with the ornament gun out: magazine out, magazine in, bolt home.
   reload() {
     if (this.muted) return;
+    this.level = 1;
     if (this.webAudioReady()) {
       const t = this.ctx.currentTime + 0.001;
       this.tick(t, { freq: 1100, gain: 0.14, dur: 0.05 });
@@ -612,6 +666,7 @@ class GunSounds {
   // The magazine ran dry: a hollow, low thunk, landing just after the last shot.
   empty() {
     if (this.muted) return;
+    this.level = 1;
     if (this.webAudioReady()) {
       const t = this.ctx.currentTime + 0.22;
       this.sweep(t, { type: "triangle", from: 190, to: 70, dur: 0.16, gain: 0.18 });
@@ -619,6 +674,17 @@ class GunSounds {
       return;
     }
     this.playClip(this.mediaClips().empty, 0.4);
+  }
+
+  // The heal tool's ivy growing back: three soft rising notes. (Web Audio only:
+  // it is a nicety, not worth a recording.)
+  chime(level = 1) {
+    if (!this.webAudioReady()) return;
+    this.level = level;
+    const t = this.ctx.currentTime + 0.001;
+    [660, 880, 1320].forEach((f, i) => {
+      this.sweep(t + i * 0.11, { type: "sine", from: f, to: f * 1.01, dur: 0.4, gain: 0.06 });
+    });
   }
 
   // --- The media engine -------------------------------------------------
@@ -686,7 +752,7 @@ class GunSounds {
 
     const env = ctx.createGain();
     env.gain.setValueAtTime(0.0001, t);
-    env.gain.exponentialRampToValueAtTime(gain, t + 0.004);
+    env.gain.exponentialRampToValueAtTime(gain * this.level, t + 0.004);
     env.gain.exponentialRampToValueAtTime(0.0001, t + decay);
 
     src.connect(band).connect(low).connect(env).connect(this.master);
@@ -704,7 +770,7 @@ class GunSounds {
 
     const env = ctx.createGain();
     env.gain.setValueAtTime(0.0001, t);
-    env.gain.exponentialRampToValueAtTime(gain, t + 0.006);
+    env.gain.exponentialRampToValueAtTime(gain * this.level, t + 0.006);
     env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
 
     osc.connect(env).connect(this.master);
@@ -730,182 +796,7 @@ function makeNoiseBuffer(ctx, seconds = 0.5) {
 return GunSounds;
 })();
 
-// ===== server.js =====
-const Gadget = (() => {
-// Ornament shape names here must match the drawing code in ornaments.js (client).
-const SHAPES = ["ball", "ball", "ball", "star", "bell", "snowflake", "heart", "cane", "gift"];
-
-const PALETTE = [
-  ["#e63946", "#ffffff"],
-  ["#ffd166", "#b45309"],
-  ["#4cc9f0", "#ffffff"],
-  ["#06d6a0", "#0b3d2e"],
-  ["#b892ff", "#f5edff"],
-  ["#ff8fab", "#fff0f4"],
-  ["#f4a261", "#fff3e0"],
-  ["#e9f5ff", "#8ecae6"],
-  ["#c1121f", "#ffd166"],
-  ["#2a9d8f", "#f4f1de"],
-  ["#ffb703", "#6b3e00"],
-];
-
-const PATTERNS = ["plain", "plain", "stripe", "dots"];
-
-const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
-const clamp01 = (n) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5);
-
-function makeOrnament() {
-  const [main, accent] = pick(PALETTE);
-  const shape = pick(SHAPES);
-  return {
-    id: crypto.randomUUID(),
-    shape,
-    main,
-    accent,
-    pattern: shape === "ball" ? pick(PATTERNS) : "plain",
-    size: Math.round((0.78 + Math.random() * 0.44) * 100) / 100,
-    rot: Math.round((Math.random() - 0.5) * 32),
-  };
-}
-
-// How many ornaments the box holds. Any more wait on the pile on top of it.
-const BOX_SIZE = 18;
-
-function makeTray(count = BOX_SIZE) {
-  return Array.from({ length: count }, makeOrnament);
-}
-
-function initialState() {
-  return { tray: makeTray(), placed: [], pile: [] };
-}
-
-class Gadget extends DurableObject {
-  constructor(ctx, env) {
-    super(ctx, env);
-    this.subscribers = new Set();
-    this.loading = null;
-  }
-
-  async #state() {
-    if (this.state) {
-      this.state.pile ||= []; // saved before there was a pile
-      return this.state;
-    }
-    if (!this.loading) {
-      this.loading = (async () => {
-        let s = await this.ctx.storage.get("state");
-        if (!s || !Array.isArray(s.tray) || !Array.isArray(s.placed)) {
-          s = initialState();
-          await this.ctx.storage.put("state", s);
-        }
-        s.pile ||= [];
-        this.state = s;
-        return s;
-      })();
-    }
-    return this.loading;
-  }
-
-  // Back in the box, or onto the pile when the box is full.
-  #stow(s, { x, y, ...ornament }) {
-    (s.tray.length < BOX_SIZE ? s.tray : s.pile).push(ornament);
-  }
-
-  async #save() {
-    await this.ctx.storage.put("state", this.state);
-    this.#broadcast();
-  }
-
-  #broadcast() {
-    for (const cb of [...this.subscribers]) {
-      try {
-        const p = cb.update(this.state);
-        if (p && typeof p.catch === "function") {
-          p.catch(() => this.subscribers.delete(cb));
-        }
-      } catch {
-        this.subscribers.delete(cb);
-      }
-    }
-  }
-
-  async getState() {
-    return await this.#state();
-  }
-
-  async subscribe(callback) {
-    const cb = callback.dup();
-    this.subscribers.add(cb);
-    try {
-      cb.onRpcBroken(() => this.subscribers.delete(cb));
-    } catch {
-      // Older stub implementations may not support disconnect callbacks.
-    }
-    const s = await this.#state();
-    try {
-      await cb.update(s);
-    } catch {
-      this.subscribers.delete(cb);
-    }
-  }
-
-  // Move an ornament from the box, or from the pile on it, onto the tree. The
-  // pile drains into the room that leaves in the box.
-  async place(id, x, y) {
-    const s = await this.#state();
-    const from = [s.tray, s.pile].find((list) => list.some((o) => o.id === id));
-    if (!from) return s;
-    const [o] = from.splice(from.findIndex((o) => o.id === id), 1);
-    s.placed.push({ ...o, x: clamp01(x), y: clamp01(y) });
-    while (s.pile.length && s.tray.length < BOX_SIZE) s.tray.push(s.pile.shift());
-    await this.#save();
-    return s;
-  }
-
-  // Reposition an ornament that is already on the tree.
-  async movePlaced(id, x, y) {
-    const s = await this.#state();
-    const p = s.placed.find((o) => o.id === id);
-    if (!p) return s;
-    p.x = clamp01(x);
-    p.y = clamp01(y);
-    await this.#save();
-    return s;
-  }
-
-  // Take an ornament off the tree and return it to the box.
-  async remove(id) {
-    const s = await this.#state();
-    const i = s.placed.findIndex((o) => o.id === id);
-    if (i < 0) return s;
-    const [p] = s.placed.splice(i, 1);
-    this.#stow(s, p);
-    await this.#save();
-    return s;
-  }
-
-  async clearTree() {
-    const s = await this.#state();
-    for (const p of s.placed) this.#stow(s, p);
-    s.placed = [];
-    await this.#save();
-    return s;
-  }
-
-  // Fresh set of ornaments in the box. The tree and the pile are left untouched.
-  async shuffle() {
-    const s = await this.#state();
-    s.tray = makeTray();
-    await this.#save();
-    return s;
-  }
-}
-
-return Gadget;
-})();
-
 // ===== client.js =====
-const client = (() => {
 // The tree is drawn in a 0..100 coordinate box. These three triangles are the
 // three tiers of the tree; an ornament may only be dropped where one of them is.
 const TRIANGLES = [
@@ -935,6 +826,25 @@ const AK_LENGTH = 270;
 const AK_PIVOT = { x: 110, y: 34 };
 const AK_MUZZLE = { x: 268, y: 34 };
 const AK_EJECTOR = { x: 130, y: 27 };
+
+// --- heal ---
+// The heal tool closes the holes near its tip, HEAL_RATE units of radius a
+// second. A full charge closes half the tree (HEAL_CAPACITY, further down).
+const HEAL_RATE = 6;
+const HEAL_RELOAD_MS = 900;
+const HEAL_FLUSH_MS = 100; // healing goes to the server in batches this often
+
+// Holes: these must match server/tree.js (see applyHoleOp).
+const MAX_HOLES = 400;
+const HOLE_MAX = 6;
+const HOLE_GROWTH = 0.45;
+const HOLE_MIN = 0.5;
+const HEAL_REACH = 4;
+
+// --- other people ---
+const REMOTE_LEVEL = 0.35; // how loud other people's tools are
+const PRESENCE_MS = 33; // send my pointer at most this often
+const NO_COLOR = "#8a94a6"; // until the server has given me a colour
 
 // The middle of the tree and half its width, as fractions of the stage.
 const TREE_CENTER = { x: 0.5, y: 0.51 };
@@ -1032,10 +942,64 @@ function bulletHitsTree(x, y) {
   return Math.hypot(x - 50, y - 7.6) < 5;
 }
 
-// A ragged bullet hole as an SVG path. The same hole always gives the same
-// outline, so it can be redrawn at another scale for the splintered rim. The
-// stage is 5:6, hence the squashed y: it makes the hole round on screen.
-function holePath({ x, y, r, jag }, scale) {
+// The whole tree's area in its 0..100 units, counted on a fine grid.
+const TREE_AREA = (() => {
+  let cells = 0;
+  for (let x = 0.25; x < 100; x += 0.5) for (let y = 0.25; y < 100; y += 0.5) if (bulletHitsTree(x, y)) cells++;
+  return cells * 0.25;
+})();
+const HEAL_CAPACITY = TREE_AREA / 2;
+
+// Applies one change to the holes, in place, and returns how much hole area it
+// closed. A copy of the function in server/tree.js: the page runs it at once,
+// the server a moment later, and they must agree.
+function applyHoleOp(holes, op) {
+  if (op.kind === "hole") {
+    if (!holes.some((h) => h.id === op.id)) {
+      holes.push({ id: op.id, x: op.x, y: op.y, r: op.r, seed: op.seed });
+      if (holes.length > MAX_HOLES) holes.splice(0, holes.length - MAX_HOLES);
+    }
+    return 0;
+  }
+  if (op.kind === "grow") {
+    const h = holes.find((h) => h.id === op.id);
+    if (h) h.r = Math.min(h.r + HOLE_GROWTH, HOLE_MAX);
+    return 0;
+  }
+  if (op.kind === "heal") {
+    let closed = 0;
+    for (let i = holes.length - 1; i >= 0; i--) {
+      const h = holes[i];
+      if (Math.hypot(h.x - op.x, ((h.y - op.y) * 6) / 5) > HEAL_REACH + h.r) continue;
+      const r = h.r - op.dr < HOLE_MIN ? 0 : h.r - op.dr;
+      closed += ((Math.PI * 5) / 6) * (h.r * h.r - r * r);
+      if (r) h.r = r;
+      else holes.splice(i, 1);
+    }
+    return closed;
+  }
+  return 0;
+}
+
+// How ragged a hole is, all the way round. The same seed always gives the
+// same outline, on every page.
+const jags = new Map();
+function jagFor(seed) {
+  let jag = jags.get(seed);
+  if (!jag) {
+    let s = seed >>> 0 || 1;
+    const rnd = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+    jag = Array.from({ length: 11 }, (_, i) => (i % 2 ? 0.72 : 1) + rnd() * 0.3);
+    jags.set(seed, jag);
+  }
+  return jag;
+}
+
+// A ragged bullet hole as an SVG path, at `scale` times its size (larger for
+// the splintered rim). The stage is 5:6, hence the squashed y: it makes the
+// hole round on screen.
+function holePath({ x, y, r, seed }, scale) {
+  const jag = jagFor(seed);
   let d = "";
   for (let i = 0; i < jag.length; i++) {
     const a = ((Math.PI * 2) / jag.length) * i;
@@ -1043,6 +1007,33 @@ function holePath({ x, y, r, jag }, scale) {
     d += (i ? "L" : "M") + (x + Math.cos(a) * rr).toFixed(2) + "," + (y + (Math.sin(a) * rr * 5) / 6).toFixed(2);
   }
   return d + "Z";
+}
+
+const round4 = (n) => Math.round(n * 1e4) / 1e4;
+const randomId = () => Math.random().toString(36).slice(2, 12);
+const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : NO_COLOR);
+let uidCount = 0;
+const uid = () => `u${++uidCount}`; // for ids inside SVGs drawn more than once
+
+// A colour mixed towards white (amount > 0) or black (amount < 0).
+function shade(hex, amount) {
+  const n = parseInt(hex.slice(1), 16);
+  const mix = (c) => Math.round(amount > 0 ? c + (255 - c) * amount : c * (1 + amount));
+  return "#" + [16, 8, 0].map((s) => mix((n >> s) & 255).toString(16).padStart(2, "0")).join("");
+}
+
+function el(tag, className) {
+  const e = document.createElement(tag);
+  e.className = className;
+  return e;
+}
+
+// Lays a thin horizontal element (laser, tracer) between two points.
+function stretch(e, from, to) {
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  e.style.width = `${Math.hypot(dx, dy)}px`;
+  e.style.transform = `translate(${from.x}px, ${from.y}px) rotate(${Math.atan2(dy, dx)}rad)`;
 }
 
 // Throws a small scrap (casing, splinter) through the air, then removes it.
@@ -1130,22 +1121,22 @@ function treeSvg() {
   </svg>`;
 }
 
-// The gun cursor, drawn pointing straight up. Its muzzle is at (32, 4.5) of the
+// The ornament gun, drawn pointing straight up, in its owner's colour. Its muzzle is at (32, 4.5) of the
 // 64x64 box, which is the point that sits on the pointer.
-function gunSvg() {
+function gunSvg(color = NO_COLOR, id = "gun") {
   return `<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">
     <defs>
-      <linearGradient id="gunMetal" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0" stop-color="#6b7789"/>
-        <stop offset="0.5" stop-color="#43505f"/>
-        <stop offset="1" stop-color="#2b3542"/>
+      <linearGradient id="${id}Metal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="${shade(color, 0.3)}"/>
+        <stop offset="0.5" stop-color="${color}"/>
+        <stop offset="1" stop-color="${shade(color, -0.45)}"/>
       </linearGradient>
     </defs>
     <path d="M30 40h16l6 20a3 3 0 0 1-3 3.6H36a3 3 0 0 1-3-2.6Z" fill="#2f3946"/>
     <path d="M34 44h12l4 14H36Z" fill="#3d4a5a" opacity=".75"/>
     <path d="M28 44c-6 2-7 9-1 11" fill="none" stroke="#43505f" stroke-width="3.2" stroke-linecap="round"/>
-    <rect x="20" y="30" width="26" height="14" rx="5" fill="url(#gunMetal)"/>
-    <rect x="25" y="8" width="14" height="26" rx="4" fill="url(#gunMetal)"/>
+    <rect x="20" y="30" width="26" height="14" rx="5" fill="url(#${id}Metal)"/>
+    <rect x="25" y="8" width="14" height="26" rx="4" fill="url(#${id}Metal)"/>
     <rect x="26.5" y="4.5" width="11" height="5" rx="2.2" fill="#8f9db0"/>
     <rect x="27.5" y="13" width="4" height="14" rx="2" fill="#ffffff" opacity=".16"/>
     <rect x="22.5" y="33" width="8" height="3" rx="1.5" fill="#b91c1c"/>
@@ -1154,26 +1145,27 @@ function gunSvg() {
 }
 
 // The ak47, drawn lying flat and pointing right. The magazine and the bolt are
-// their own groups, because the reload moves them.
-function akSvg() {
+// their own groups, because the reload moves them. The woodwork is in the
+// owner's colour.
+function akSvg(color = NO_COLOR, id = "ak") {
   return `<svg viewBox="0 0 270 96" width="270" height="96" aria-hidden="true" focusable="false">
     <defs>
-      <linearGradient id="akSteel" x1="0" y1="0" x2="0" y2="1">
+      <linearGradient id="${id}Steel" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="#7d8792"/>
         <stop offset="0.4" stop-color="#4a525c"/>
         <stop offset="1" stop-color="#262b32"/>
       </linearGradient>
-      <linearGradient id="akWood" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0" stop-color="#d28a48"/>
-        <stop offset="0.5" stop-color="#a85f28"/>
-        <stop offset="1" stop-color="#6f3812"/>
+      <linearGradient id="${id}Wood" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="${shade(color, 0.3)}"/>
+        <stop offset="0.5" stop-color="${color}"/>
+        <stop offset="1" stop-color="${shade(color, -0.4)}"/>
       </linearGradient>
-      <linearGradient id="akMagSteel" x1="0" y1="0" x2="1" y2="0.25">
+      <linearGradient id="${id}Mag" x1="0" y1="0" x2="1" y2="0.25">
         <stop offset="0" stop-color="#2b3037"/>
         <stop offset="0.5" stop-color="#5a636e"/>
         <stop offset="1" stop-color="#2f353d"/>
       </linearGradient>
-      <radialGradient id="akFlashGrad">
+      <radialGradient id="${id}Flash">
         <stop offset="0" stop-color="#ffffff"/>
         <stop offset="0.35" stop-color="#ffe58a"/>
         <stop offset="0.75" stop-color="#ff9d2e" stop-opacity=".85"/>
@@ -1181,34 +1173,34 @@ function akSvg() {
       </radialGradient>
     </defs>
 
-    <g id="akFlash" opacity="0">
-      <path d="M0-4 L14-17 L17-6 L46-9 L31 0 L46 9 L17 6 L14 17 L0 4 Z" fill="url(#akFlashGrad)"/>
-      <circle r="15" cx="6" fill="url(#akFlashGrad)"/>
+    <g class="ak-flash" opacity="0">
+      <path d="M0-4 L14-17 L17-6 L46-9 L31 0 L46 9 L17 6 L14 17 L0 4 Z" fill="url(#${id}Flash)"/>
+      <circle r="15" cx="6" fill="url(#${id}Flash)"/>
     </g>
 
-    <g id="akMag">
+    <g class="ak-mag">
       <path d="M122 43H146C146.5 59 152.5 73 164 85.5L146.5 94.5C131 81 123 64 122 43Z"
-        fill="url(#akMagSteel)" stroke="#1b1f24" stroke-width="1" stroke-linejoin="round"/>
+        fill="url(#${id}Mag)" stroke="#1b1f24" stroke-width="1" stroke-linejoin="round"/>
       <path d="M129 48C130 64 137 78 150 90.5M137.5 48C138.5 62 144.5 75 156.5 87.5" fill="none"
         stroke="#1b1f24" stroke-width="1.3" opacity=".7"/>
       <path d="M147.2 95.4L165 86.2L162.8 83.3L144.5 92.6Z" fill="#3a414a" stroke="#1b1f24" stroke-width=".8"/>
     </g>
 
     <path d="M82 29.5L70 31C48 33.5 26 37 6 40.5Q3.2 41 3.5 44L6.5 65.5Q7 68.5 10 67.6C30 61 50 53 67 47.5L82 46.5Z"
-      fill="url(#akWood)" stroke="#4b250b" stroke-width="1" stroke-linejoin="round"/>
-    <path d="M14 44.5C34 41 54 37.5 76 35.5M18 55C36 50 52 45.5 72 41.5" fill="none" stroke="#4b250b" stroke-width=".9" opacity=".35"/>
+      fill="url(#${id}Wood)" stroke="${shade(color, -0.6)}" stroke-width="1" stroke-linejoin="round"/>
+    <path d="M14 44.5C34 41 54 37.5 76 35.5M18 55C36 50 52 45.5 72 41.5" fill="none" stroke="${shade(color, -0.6)}" stroke-width=".9" opacity=".35"/>
     <path d="M6.5 40.4L3.2 41.2Q2 41.6 2.3 44L5.4 66.5Q6 69 8.6 68L11 67.2Z" fill="#30363e"/>
 
     <path d="M87 46H101.5C101 54 98.5 62 94.5 74.5Q93.5 78 90 77L81 74.5Q78.3 73.6 79.2 70.5C82 62 85.5 55 87 46Z"
-      fill="url(#akWood)" stroke="#4b250b" stroke-width="1" stroke-linejoin="round"/>
+      fill="url(#${id}Wood)" stroke="${shade(color, -0.6)}" stroke-width="1" stroke-linejoin="round"/>
     <path d="M101 46V53Q101 57.5 105.5 57.5H117.5Q122 57.5 122 53V46" fill="none" stroke="#2b3037" stroke-width="2.2"/>
     <path d="M111 46C110 50 110.5 53 113.5 55" fill="none" stroke="#59626d" stroke-width="2" stroke-linecap="round"/>
 
-    <path d="M79 30Q79 21.5 87 21.5H139L147 26V46H79Z" fill="url(#akSteel)" stroke="#1b1f24" stroke-width="1" stroke-linejoin="round"/>
+    <path d="M79 30Q79 21.5 87 21.5H139L147 26V46H79Z" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width="1" stroke-linejoin="round"/>
     <path d="M79.5 30.5H147" stroke="#1b1f24" stroke-width="1" opacity=".7"/>
     <path d="M91 22.5V30M98 22.5V30M105 22.5V30M112 22.5V30" stroke="#1b1f24" stroke-width="1.2" opacity=".45"/>
     <rect x="119" y="24.5" width="22" height="5.5" rx="1.5" fill="#14171b"/>
-    <g id="akBolt">
+    <g class="ak-bolt">
       <rect x="121" y="25.3" width="18" height="3.8" rx="1" fill="#aab4bf"/>
       <rect x="133" y="23.6" width="7" height="5" rx="2" fill="#d3dae1" stroke="#1b1f24" stroke-width=".7"/>
     </g>
@@ -1216,29 +1208,71 @@ function akSvg() {
     <circle cx="99" cy="37.5" r="2.6" fill="#8b95a1" stroke="#1b1f24" stroke-width=".7"/>
     <g fill="#1b1f24" opacity=".75"><circle cx="84" cy="42" r="1.1"/><circle cx="119" cy="43" r="1.1"/><circle cx="143" cy="42" r="1.1"/></g>
 
-    <rect x="200" y="31.2" width="60" height="5.6" fill="url(#akSteel)" stroke="#1b1f24" stroke-width=".7"/>
+    <rect x="200" y="31.2" width="60" height="5.6" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width=".7"/>
     <path d="M200 40H246" stroke="#59626d" stroke-width="1.7"/>
-    <rect x="152" y="23" width="58" height="5.6" rx="1.5" fill="url(#akSteel)" stroke="#1b1f24" stroke-width=".7"/>
-    <path d="M162 21.6H193Q196 21.6 196 24.5V30H159V24.5Q159 21.6 162 21.6Z" fill="url(#akWood)" stroke="#4b250b" stroke-width=".9"/>
-    <path d="M152 31.5H200V42Q200 44.5 197 44.8C183 47.5 168 47.5 155 46Q152 45.7 152 43Z" fill="url(#akWood)" stroke="#4b250b" stroke-width="1"/>
-    <path d="M160 37H192M160 41H190" stroke="#4b250b" stroke-width=".9" opacity=".4"/>
-    <path d="M146 24L150 18H158V46H146Z" fill="url(#akSteel)" stroke="#1b1f24" stroke-width=".9" stroke-linejoin="round"/>
+    <rect x="152" y="23" width="58" height="5.6" rx="1.5" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width=".7"/>
+    <path d="M162 21.6H193Q196 21.6 196 24.5V30H159V24.5Q159 21.6 162 21.6Z" fill="url(#${id}Wood)" stroke="${shade(color, -0.6)}" stroke-width=".9"/>
+    <path d="M152 31.5H200V42Q200 44.5 197 44.8C183 47.5 168 47.5 155 46Q152 45.7 152 43Z" fill="url(#${id}Wood)" stroke="${shade(color, -0.6)}" stroke-width="1"/>
+    <path d="M160 37H192M160 41H190" stroke="${shade(color, -0.6)}" stroke-width=".9" opacity=".4"/>
+    <path d="M146 24L150 18H158V46H146Z" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width=".9" stroke-linejoin="round"/>
     <path d="M149 18L164 14.5V17L155 19.5Z" fill="#4a525c" stroke="#1b1f24" stroke-width=".6"/>
-    <path d="M203 22H210L213 30V39H203Z" fill="url(#akSteel)" stroke="#1b1f24" stroke-width=".8"/>
+    <path d="M203 22H210L213 30V39H203Z" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width=".8"/>
 
-    <path d="M239 41V31L243 18H249L252 31V41Z" fill="url(#akSteel)" stroke="#1b1f24" stroke-width=".8" stroke-linejoin="round"/>
+    <path d="M239 41V31L243 18H249L252 31V41Z" fill="url(#${id}Steel)" stroke="#1b1f24" stroke-width=".8" stroke-linejoin="round"/>
     <path d="M242.5 18.5V11.5M249.5 18.5V11.5M246 18.5V13" stroke="#2b3037" stroke-width="1.7" stroke-linecap="round"/>
     <path d="M256 29.8H265L268.5 38.2H256Z" fill="#4a525c" stroke="#1b1f24" stroke-width=".8" stroke-linejoin="round"/>
   </svg>`;
 }
 
-// What the cursor turns into over the stage in ak47 mode.
-function reticleSvg() {
+// What the cursor turns into over the stage in ak47 mode, in its owner's colour.
+function reticleSvg(color = NO_COLOR) {
   const ring = `<circle cx="22" cy="22" r="13"/><path d="M22 2V14M22 30V42M2 22H14M30 22H42"/>`;
   return `<svg viewBox="0 0 44 44" aria-hidden="true" focusable="false" fill="none" stroke-linecap="round">
     <g stroke="#000000" stroke-opacity=".55" stroke-width="4">${ring}</g>
-    <g stroke="#ffffff" stroke-width="1.8">${ring}</g>
+    <g stroke="${shade(color, 0.35)}" stroke-width="1.8">${ring}</g>
     <circle cx="22" cy="22" r="2.6" fill="#ff2d2d"/>
+  </svg>`;
+}
+
+// The heal tool: a walking cane wound with glowing ivy, a band in its owner's
+// colour. Its tip, bottom middle of the 60 x 140 box, is the point that heals.
+const LEAF = "M0 0C-3-1-4.6-4-3.2-6.6C-2.3-5.8-1.2-5.6 0-7.8C1.2-5.6 2.3-5.8 3.2-6.6C4.6-4 3-1 0 0Z";
+function caneSvg(color = NO_COLOR, id = "cane") {
+  const wind = (y) => 30 + Math.sin(y / 6.5) * 5;
+  let vine = "";
+  for (let y = 48; y <= 128; y += 2) vine += (vine ? "L" : "M") + wind(y).toFixed(1) + "," + y;
+  let leaves = "";
+  let i = 0;
+  for (let y = 52; y <= 124; y += 8, i++) {
+    const turn = (i % 2 ? 1 : -1) * (55 + (i % 3) * 12);
+    leaves += `<g transform="translate(${wind(y).toFixed(1)} ${y}) rotate(${turn})"><path class="leaf" style="--i:${i}" d="${LEAF}"/></g>`;
+  }
+  for (const [x, y, turn] of [[9, 23, -60], [17, 17.5, -10], [26, 21, 45]]) {
+    leaves += `<g transform="translate(${x} ${y}) rotate(${turn})"><path class="leaf" style="--i:${i++}" d="${LEAF}"/></g>`;
+  }
+  return `<svg viewBox="0 0 60 140" aria-hidden="true" focusable="false">
+    <defs>
+      <filter id="${id}Glow" x="-60%" y="-20%" width="220%" height="140%">
+        <feGaussianBlur stdDeviation="1.8" result="blur"/>
+        <feMerge><feMergeNode in="blur"/><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+    </defs>
+    <path d="M30 134V30A12 12 0 0 0 6 30V35" fill="none" stroke="#3d2410" stroke-width="9" stroke-linecap="round"/>
+    <path d="M30 134V30A12 12 0 0 0 6 30V35" fill="none" stroke="#b0743c" stroke-width="6.4" stroke-linecap="round"/>
+    <path d="M28.4 128V31" stroke="#e3ae74" stroke-width="1.3" stroke-linecap="round" opacity=".75"/>
+    <rect x="25.3" y="37" width="9.4" height="6.5" rx="1.6" fill="${color}" stroke="rgba(0,0,0,.45)" stroke-width=".8"/>
+    <rect x="26.6" y="131" width="6.8" height="9" rx="2" fill="#3b4048"/>
+    <g class="ivy" filter="url(#${id}Glow)" fill="#51cf66" stroke="#2b8a3e" stroke-width=".5">
+      <path class="vine" d="${vine}" fill="none" stroke="#2f9e44" stroke-width="1.5" stroke-linecap="round"/>
+      ${leaves}
+    </g>
+  </svg>`;
+}
+
+// Somebody else's pointer, in their colour. Its tip is at (2, 2).
+function arrowSvg(color) {
+  return `<svg viewBox="0 0 20 24" width="20" height="24" aria-hidden="true" focusable="false">
+    <path d="M2 2V19L6.5 15L9.5 22L12.5 20.7L9.6 14H16Z" fill="${color}" stroke="#ffffff" stroke-width="1.6" stroke-linejoin="round"/>
   </svg>`;
 }
 
@@ -1338,7 +1372,6 @@ const STYLE = `
   .gun-hint { font-size: 12.5px; color: var(--subtle); }
   .gun-hint.warn { color: var(--brand); font-weight: 600; }
   .sound-btn { display: inline-flex; align-items: center; gap: 6px; }
-  .sound-btn[hidden] { display: none; }
   .sound-btn svg { display: block; width: 14px; height: 14px; }
   .sound-btn.off { color: var(--subtle); }
 
@@ -1384,7 +1417,7 @@ const STYLE = `
   .stage.droppable { box-shadow: inset 0 0 0 2px rgba(255, 214, 102, 0.85), 0 8px 22px rgba(0, 0, 0, 0.16); }
 
   /* The tree and everything hanging on it, so that a hit shakes them together. */
-  .tree-rig { position: absolute; inset: 0; transform-origin: 50% 97%; }
+  .tree-rig { position: absolute; inset: 0; transform-origin: 50% 97%; will-change: transform; }
   .tree { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .overlay { position: absolute; inset: 0; }
 
@@ -1501,19 +1534,100 @@ const STYLE = `
   body.ak-mode .orn:hover { filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45)); }
   body.ak-mode .chip { cursor: default; }
   body.ak-mode .chip:hover { transform: none; border-color: var(--line); }
-  body.ak-mode .tree-rig { will-change: transform; }
+  body.heal-mode .stage,
+  body.heal-mode .stage .orn { cursor: none; }
+  body.heal-mode .orn:hover { filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45)); }
+  body.heal-mode .chip { cursor: default; }
+  body.heal-mode .chip:hover { transform: none; border-color: var(--line); }
 
-  /* Covers the page, not just the stage: the rifle stands beside the stage.
-     Everything in it is placed every frame by App.poseAk(). */
-  .ak-layer {
+  /* Everybody's tools, and the bits that fly off. It covers the page, not just
+     the stage: rifles stand beside the stage. Everything in it is placed every
+     frame by App.frame(). */
+  .world {
     position: fixed;
     inset: 0;
     overflow: hidden;
     z-index: 9998;
     pointer-events: none;
   }
-  .ak-layer[hidden] { display: none; }
-  .ak-layer > * { position: absolute; left: 0; top: 0; }
+  .world > * { position: absolute; left: 0; top: 0; }
+
+  .peer-cursor { margin: -2px 0 0 -2px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45)); }
+  .peer-cursor svg { display: block; }
+
+  /* --- Heal ------------------------------------------------------------ */
+  .cane { width: 0; height: 0; }
+  .cane-tilt {
+    position: absolute;
+    left: -24px;
+    top: -112px;
+    width: 48px;
+    height: 112px;
+    transform: rotate(24deg);
+    transform-origin: 24px 112px;
+    filter: drop-shadow(0 4px 6px rgba(0, 0, 0, 0.35));
+  }
+  .cane-tilt svg { display: block; width: 100%; height: 100%; overflow: visible; }
+  .cane .leaf { transform-box: fill-box; transform-origin: 50% 100%; }
+  .cane-glow {
+    position: absolute;
+    left: -26px;
+    top: -26px;
+    width: 52px;
+    height: 52px;
+    border-radius: 50%;
+    opacity: 0;
+    background: radial-gradient(circle, rgba(178, 242, 187, 0.85), rgba(81, 207, 102, 0.3) 52%, rgba(81, 207, 102, 0) 70%);
+    transition: opacity 0.15s ease;
+  }
+  .cane.active .cane-glow { opacity: 1; animation: glowPulse 0.6s ease-in-out infinite; }
+  .cane.active .cane-tilt { animation: caneScrub 0.34s ease-in-out infinite; }
+  /* Out of healing: the ivy wilts and the cane droops. */
+  .cane.wilted .cane-tilt { animation: caneDroop 1.6s ease-in-out infinite; }
+  .cane.wilted .ivy { filter: none; }
+  .cane.wilted .leaf { fill: #9c9a6b; stroke: #6f6d48; }
+  .cane.wilted .vine { stroke: #7a7856; }
+  /* Reloading: the ivy grows back, leaf by leaf from the tip up. */
+  .cane.regrow .leaf { animation: leafGrow 0.75s ease-out both; animation-delay: calc(var(--i) * 30ms); }
+  .sparkle {
+    width: 5px;
+    height: 5px;
+    margin: -2.5px 0 0 -2.5px;
+    border-radius: 50%;
+    background: #d3f9d8;
+    box-shadow: 0 0 6px 2px rgba(81, 207, 102, 0.85);
+  }
+  @keyframes caneScrub {
+    0%, 100% { transform: rotate(19deg); }
+    50% { transform: rotate(31deg) translateY(-2px); }
+  }
+  @keyframes caneDroop {
+    0%, 100% { transform: rotate(40deg) translateY(4px); }
+    50% { transform: rotate(52deg) translateY(2px); }
+  }
+  @keyframes leafGrow {
+    from { transform: scale(0); }
+    to { transform: scale(1); }
+  }
+  @keyframes glowPulse {
+    0%, 100% { transform: scale(0.9); }
+    50% { transform: scale(1.15); }
+  }
+  .heal-meter {
+    width: 150px;
+    height: 12px;
+    overflow: hidden;
+    border-radius: 6px;
+    border: 1px solid var(--line);
+    background: var(--chip-bg);
+  }
+  .heal-meter span {
+    display: block;
+    height: 100%;
+    background: linear-gradient(90deg, #2b8a3e, #69db7c);
+    box-shadow: 0 0 8px rgba(81, 207, 102, 0.7);
+  }
+  .ak-count.wide { min-width: 4ch; }
 
   .ak { transform-origin: 0 0; will-change: transform; filter: drop-shadow(0 5px 6px rgba(0, 0, 0, 0.35)); }
   .ak svg { display: block; overflow: visible; }
@@ -1553,8 +1667,8 @@ const STYLE = `
   }
   .ak-hud[hidden] { display: none; }
   /* No free corner on a narrow page: the ammo gets its own row at the top right. */
-  @media (max-width: 1080px) {
-    .ak-hud { position: static; align-self: flex-end; }
+  @media (max-width: 1240px) {
+    .ak-hud { position: static; align-self: flex-start; }
   }
   .ak-rounds { display: flex; gap: 2px; }
   .ak-rounds span { width: 6px; height: 22px; transition: opacity 0.12s ease, transform 0.12s ease; }
@@ -1587,7 +1701,7 @@ const STYLE = `
     transition: transform 0.16s ease-in;
   }
   .pile-orn svg { display: block; width: 100%; height: 100%; }
-  body.gun-mode .pile-orn, body.ak-mode .pile-orn { cursor: default; }
+  body.gun-mode .pile-orn, body.ak-mode .pile-orn, body.heal-mode .pile-orn { cursor: default; }
 
   .fall-layer { position: fixed; inset: 0; overflow: hidden; z-index: 9997; pointer-events: none; }
   .fall-layer > * { position: absolute; left: 0; top: 0; }
@@ -1628,70 +1742,75 @@ const STYLE = `
     .app { max-width: 100%; }
     .actions { display: none; }
     .mode-bar { display: none; }
-    .gun-holder, .ak-layer, .ak-hud, .fall-layer { display: none; }
+    .world, .ak-hud, .fall-layer { display: none; }
     .chips { max-height: none; overflow: visible; }
     .stage { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   }
 `;
 
-class Subscription extends RpcTarget {
-  constructor(app) {
-    super();
-    this.app = app;
+// --- Tools -----------------------------------------------------------
+// Each of these draws one tool, mine or somebody else's, in its owner's colour.
+
+// The ornament gun. Its muzzle sits on the pointer.
+class Pistol {
+  constructor(parent, color) {
+    this.holder = el("div", "gun-holder");
+    parent.appendChild(this.holder);
+    this.setColor(color);
   }
 
-  update(state) {
-    this.app.setState(state);
+  setColor(color) {
+    this.holder.innerHTML = `<div class="gun-sway"><div class="gun">${gunSvg(color, uid())}</div><div class="flash"></div></div>`;
+    this.sway = this.holder.querySelector(".gun-sway");
+    this.body = this.holder.querySelector(".gun");
+    this.flash = this.holder.querySelector(".flash");
   }
 
-  [Symbol.dispose]() {
-    // Connection lost; the gadget stub survives reconnects, so resubscribe.
-    const app = this.app;
-    if (app.closed || app.resubscribes > 20) return;
-    app.resubscribes++;
-    Promise.resolve()
-      .then(() => app.gadget.subscribe(new Subscription(app)))
-      .catch(() => {});
+  place(x, y) {
+    this.holder.style.transform = `translate3d(${x}px, ${y}px, 0)`;
+  }
+
+  show(on) {
+    this.holder.classList.toggle("visible", on);
+  }
+
+  setEmpty(on) {
+    this.sway.classList.toggle("empty", on);
+  }
+
+  recoil() {
+    pulse(this.body, "recoil", "click");
+    pulse(this.flash, "on");
+  }
+
+  click() {
+    pulse(this.body, "click", "recoil");
+  }
+
+  remove() {
+    this.holder.remove();
   }
 }
 
-class App {
-  constructor(gadget) {
-    this.gadget = gadget;
-    this.state = { tray: [], placed: [], pile: [] };
-    this.drag = null;
-    this.resubscribes = 0;
-    this.closed = false;
-    // The ornament gun is a per-viewer cursor mode, so it stays on this client only.
-    this.gunMode = false;
-    this.pointer = null;
-    this.firing = false;
-    this.fireTimer = null;
-    // Ornaments already fired but not yet reflected in the state we hold.
-    this.inFlight = new Set();
-    // Gun noises are synthesised in the browser; the module is lazy, so no
-    // audio exists until the first shot. `wasEmpty` drives the dry-magazine thunk.
-    this.sounds = new GunSounds();
-    this.wasEmpty = null;
-    // The ak47 and the damage it does are also local to this view: a page
-    // refresh, or Clear tree, mends the tree.
-    this.akMode = false;
-    this.holes = [];
-    // Ornaments in the air, by id, and those lying on the pile: { el, row, column }.
-    this.falls = new Map();
-    this.fallFrame = null;
-    this.piled = new Map();
-    this.ak = {
-      rounds: AK_ROUNDS,
-      pointer: null, // last known pointer position, anywhere on the page
-      over: false, // is the pointer over the stage, i.e. is there a reticle?
+// An ak47 with its laser and reticle. It stands beside the tree at a fixed
+// distance, on the side its owner's pointer is on and level with it. At rest it
+// points at the middle of the tree; while firing it points at the reticle.
+// pose() draws it, once a frame.
+class Rifle {
+  constructor(parent, scraps, sounds, color, level = 1) {
+    this.scraps = scraps;
+    this.sounds = sounds;
+    this.level = level; // how loud its reload is
+    this.onReloaded = null;
+    this.laser = el("div", "ak-laser");
+    this.body = el("div", "ak");
+    this.reticle = el("div", "ak-reticle");
+    parent.append(this.laser, this.body, this.reticle);
+    Object.assign(this, {
       side: 1, // -1: left of the tree, 1: right of it
       y: null,
       angle: 0, // radians below the horizontal, whichever way it faces
-      firing: false,
-      aimUntil: 0, // stays on the reticle for a moment after the last shot
-      nextShot: 0,
-      burst: 0,
+      aimUntil: 0, // stays on the reticle for a moment after each shot
       reloadStart: null,
       reloadBeat: 0,
       // Springs and decays, all settling at 0.
@@ -1700,18 +1819,366 @@ class App {
       climb: 0,
       flash: 0,
       flashSize: 1,
-      shake: 0,
-      shakeSpeed: 0,
-      jitter: 0,
-      frame: null,
-      last: 0,
+      at: null, // where its muzzle and ejection port are, after pose()
+    });
+    this.setColor(color);
+    this.show(false);
+  }
+
+  setColor(color) {
+    this.body.innerHTML = akSvg(color, uid());
+    this.mag = this.body.querySelector(".ak-mag");
+    this.bolt = this.body.querySelector(".ak-bolt");
+    this.flashEl = this.body.querySelector(".ak-flash");
+    this.reticle.innerHTML = reticleSvg(color);
+  }
+
+  show(on) {
+    this.body.style.display = on ? "" : "none";
+    if (!on) this.laser.style.display = this.reticle.style.display = "none";
+  }
+
+  remove() {
+    this.laser.remove();
+    this.body.remove();
+    this.reticle.remove();
+  }
+
+  reload(now) {
+    this.reloadStart = now;
+    this.reloadBeat = 0;
+    this.aimUntil = 0;
+  }
+
+  // A round towards `to`: the rifle kicks, the muzzle flashes, a tracer flies
+  // and a casing jumps out. What it hits is up to the caller.
+  fire(to, now) {
+    this.aimUntil = now + 140;
+    const { muzzle, ejector, face, scale } = this.at;
+
+    const tracer = el("div", "ak-tracer");
+    this.scraps.appendChild(tracer);
+    stretch(tracer, muzzle, to);
+    tracer.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90 }).onfinish = () => tracer.remove();
+
+    fling(this.scraps, {
+      ...ejector,
+      vx: -face * (60 + Math.random() * 70),
+      vy: -260 - Math.random() * 90,
+      spin: face * -(500 + Math.random() * 600),
+      ms: 800,
+      width: 4 * scale + 1,
+      height: 12 * scale + 1,
+      color: "linear-gradient(90deg, #f3cf6a, #a87a1e)",
+    });
+
+    this.kick = 11;
+    this.climb = 0.035 + Math.random() * 0.025;
+    this.flash = 1;
+    this.flashSize = 0.8 + Math.random() * 0.5;
+  }
+
+  // Moves everything on by `dt` seconds and draws it. `stand` is where rifles
+  // stand on this page (App.akStand()); `input` is { pointer, over, aiming,
+  // empty } for its owner. `snap` puts it straight on target.
+  pose(dt, now, stand, input, snap = false) {
+    const { rect, center, reach, scale } = stand;
+    const pointer = input.pointer || center;
+    const follow = (seconds) => (snap ? 1 : 1 - Math.exp(-dt / seconds));
+
+    if (this.reloadStart !== null) {
+      const done = (now - this.reloadStart) / AK_RELOAD_MS;
+      const beat = AK_RELOAD_BEATS[this.reloadBeat];
+      if (beat && done >= beat[0]) {
+        this.reloadBeat++;
+        this.kick = 4;
+        this.sounds.clack(beat[1], this.level);
+      }
+      if (done >= 1) {
+        this.reloadStart = null;
+        if (this.onReloaded) this.onReloaded();
+      }
+    }
+
+    // Which side, with a few pixels of slack so it cannot flicker in the middle.
+    const side = Math.abs(pointer.x - center.x) < 4 ? this.side : Math.sign(pointer.x - center.x);
+    const flipped = side !== this.side;
+    if (flipped) {
+      this.side = side;
+      this.slide = 1; // comes in from outside instead of crossing the tree
+    }
+    const face = -side;
+
+    // Off the stage (at the Reload button, say) it waits a little way in from the
+    // corners, so that it is not hidden behind the ammo or lying on the box.
+    const inset = input.over ? 0 : 70;
+    const level = clamp(pointer.y, rect.top + inset, rect.bottom - inset);
+    this.y = this.y === null ? level : this.y + (level - this.y) * follow(0.03);
+
+    const barrel = (AK_MUZZLE.x - AK_PIVOT.x) * scale;
+    const pivot = { x: center.x + side * (reach + barrel + this.slide * 45), y: this.y };
+
+    const aiming = input.aiming || now < this.aimUntil;
+    const target = aiming ? pointer : center;
+    // Never less than a barrel's length ahead, so it cannot turn on itself.
+    const ahead = Math.max((target.x - pivot.x) * face, barrel);
+    const wanted = Math.atan2(target.y - pivot.y, ahead);
+    this.angle += (wanted - this.angle) * (flipped ? 1 : follow(aiming ? 0.02 : 0.08));
+
+    const fade = (seconds) => Math.exp(-dt / seconds);
+    this.slide *= fade(0.05);
+    this.kick *= fade(0.045);
+    this.climb *= fade(0.06);
+    this.flash *= fade(0.028);
+
+    // The magazine, the bolt, and how the rifle is held meanwhile.
+    let angle = this.angle - this.climb;
+    let bob = 0;
+    let bolt = Math.min(this.kick * 1.3, 14);
+    let mag = [0, 0, 0, 1]; // x, y, degrees, opacity
+    if (this.reloadStart !== null) {
+      const p = clamp((now - this.reloadStart) / AK_RELOAD_MS, 0, 1);
+      angle -= 0.34 * ease(0, 0.12, p) * (1 - ease(0.86, 1, p));
+      if (p < 0.36) {
+        const fall = clamp((p - 0.1) / 0.24, 0, 1);
+        mag = [fall * 10, fall * fall * 150, fall * 50, 1 - ease(0.6, 1, fall)];
+      } else {
+        const up = 1 - ease(0.38, 0.56, p);
+        mag = [up * 12, up * 70, up * 20, ease(0.36, 0.44, p)];
+      }
+      bolt = Math.max(bolt, 16 * ease(0.74, 0.82, p) * (1 - ease(0.84, 0.87, p)));
+    } else if (input.empty && !aiming) {
+      // Empty: it sways helplessly, with the magazine hanging loose.
+      const t = now / 1000;
+      angle += Math.sin(t * 4.2) * 0.15;
+      bob = Math.sin(t * 8.4) * 3;
+      mag = [2, 9 + Math.sin(t * 8.4) * 2, 7 + Math.sin(t * 8.4 + 1) * 6, 1];
+    }
+
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    // From a point in the rifle drawing to a point on the page.
+    const at = ({ x, y }) => {
+      const dx = (x - AK_PIVOT.x - this.kick) * scale;
+      const dy = (y - AK_PIVOT.y) * scale;
+      return { x: pivot.x + face * (dx * cos - dy * sin), y: pivot.y + bob + dx * sin + dy * cos };
     };
+    const muzzle = at(AK_MUZZLE);
+    this.at = { muzzle, ejector: at(AK_EJECTOR), face, scale };
+
+    this.body.style.transform =
+      `translate(${pivot.x}px, ${pivot.y + bob}px) scale(${face * scale}, ${scale}) rotate(${angle}rad) ` +
+      `translate(${-AK_PIVOT.x - this.kick}px, ${-AK_PIVOT.y}px)`;
+    this.mag.setAttribute("transform", `translate(${mag[0]} ${mag[1]}) rotate(${mag[2]} 134 46)`);
+    this.mag.setAttribute("opacity", mag[3]);
+    this.bolt.setAttribute("transform", `translate(${-bolt} 0)`);
+    this.flashEl.setAttribute("opacity", this.flash > 0.05 ? Math.min(1, this.flash * 1.6) : 0);
+    this.flashEl.setAttribute("transform", `translate(${AK_MUZZLE.x} ${AK_MUZZLE.y}) scale(${this.flashSize})`);
+
+    this.laser.style.display = this.reticle.style.display = input.over ? "block" : "none";
+    if (input.over) {
+      stretch(this.laser, muzzle, pointer);
+      this.reticle.style.transform = `translate(${pointer.x}px, ${pointer.y}px) scale(${1 + this.kick * 0.03})`;
+    }
+  }
+}
+
+// The heal tool. Its tip sits on the pointer.
+class Cane {
+  constructor(parent, color) {
+    this.el = el("div", "cane");
+    parent.appendChild(this.el);
+    this.setColor(color);
+    this.show(false);
+  }
+
+  setColor(color) {
+    this.el.innerHTML = `<div class="cane-glow"></div><div class="cane-tilt">${caneSvg(color, uid())}</div>`;
+  }
+
+  place(x, y) {
+    this.el.style.transform = `translate(${x}px, ${y}px)`;
+  }
+
+  show(on) {
+    this.el.style.display = on ? "" : "none";
+  }
+
+  // active: healing right now; wilted: out of healing.
+  set(active, wilted) {
+    this.el.classList.toggle("active", active);
+    this.el.classList.toggle("wilted", wilted);
+  }
+
+  reload() {
+    pulse(this.el, "regrow");
+  }
+
+  remove() {
+    this.el.remove();
+  }
+}
+
+// Somebody else with the page open: their pointer, and whatever they hold, as
+// the server last reported it. Positions come as fractions of their stage and
+// are drawn on mine, so everybody sees them at the same place on the tree.
+class Avatar {
+  constructor(app, info) {
+    this.app = app;
+    this.id = info.id;
+    this.color = null;
+    this.p = null;
+    this.pos = null;
+    this.cursor = el("div", "peer-cursor");
+    app.world.appendChild(this.cursor);
+    this.pistol = new Pistol(app.world, NO_COLOR);
+    this.rifle = new Rifle(app.world, app.scraps, app.sounds, NO_COLOR, REMOTE_LEVEL);
+    this.cane = new Cane(app.world, NO_COLOR);
+    this.update(info);
+  }
+
+  update(info) {
+    const color = safeColor(info.color);
+    if (color !== this.color) {
+      this.color = color;
+      this.cursor.innerHTML = arrowSvg(color);
+      this.pistol.setColor(color);
+      this.rifle.setColor(color);
+      this.cane.setColor(color);
+    }
+    this.p = info;
+  }
+
+  // Where their pointer is on my page.
+  target(rect) {
+    return { x: rect.left + this.p.x * rect.width, y: rect.top + this.p.y * rect.height };
+  }
+
+  frame(now, dt, stand) {
+    const p = this.p;
+    const tool = p && !p.hidden ? p.tool : null;
+    this.cursor.style.display = tool === "hand" ? "" : "none";
+    this.pistol.show(tool === "gun");
+    this.rifle.show(tool === "ak");
+    this.cane.show(tool === "heal");
+    if (!tool) {
+      this.pos = null;
+      return;
+    }
+    // Updates come 25 times a second; glide between them.
+    const goal = this.target(stand.rect);
+    const k = 1 - Math.exp(-dt / 0.05);
+    this.pos = this.pos ? { x: this.pos.x + (goal.x - this.pos.x) * k, y: this.pos.y + (goal.y - this.pos.y) * k } : goal;
+    const { x, y } = this.pos;
+
+    if (tool === "hand") {
+      this.cursor.style.transform = `translate(${x}px, ${y}px)`;
+    } else if (tool === "gun") {
+      this.pistol.place(x, y);
+      this.pistol.setEmpty(p.empty);
+    } else if (tool === "ak") {
+      this.rifle.pose(dt, now, stand, { pointer: this.pos, over: p.over, aiming: p.down, empty: p.empty });
+    } else {
+      const active = p.down && p.over && !p.empty;
+      this.cane.place(x, y);
+      this.cane.set(active, p.empty);
+      if (active) this.app.sparkle(x, y, dt, 14);
+    }
+  }
+
+  // One of their shots or reloads, as the server passed it on.
+  fx(msg, now, stand) {
+    const sounds = this.app.sounds;
+    if (msg.kind === "gun") {
+      this.pistol.recoil();
+      sounds.shot(REMOTE_LEVEL);
+    } else if (msg.kind === "dry") {
+      if (msg.tool === "gun") this.pistol.click();
+      else this.rifle.climb = -0.09;
+      sounds.dryClick(REMOTE_LEVEL);
+    } else if (msg.kind === "reload") {
+      if (msg.tool === "ak") this.rifle.reload(now);
+      if (msg.tool === "heal") {
+        this.cane.reload();
+        sounds.chime(REMOTE_LEVEL);
+      }
+    } else if (msg.kind === "ak") {
+      const r = stand.rect;
+      const to = { x: r.left + msg.x * r.width, y: r.top + msg.y * r.height };
+      this.rifle.show(true);
+      this.rifle.pose(0, now, stand, { pointer: to, over: this.p ? this.p.over : true, aiming: true, empty: false }, true);
+      this.rifle.fire(to, now);
+      sounds.rifleShot(REMOTE_LEVEL);
+      this.app.bulletLanded(to, this.rifle.at.face, msg);
+    }
+  }
+
+  remove() {
+    this.cursor.remove();
+    this.pistol.remove();
+    this.rifle.remove();
+    this.cane.remove();
+  }
+}
+
+class App {
+  constructor() {
+    this.link = null; // set once mounted
+    // The tree as the server last described it, and the number of its last change.
+    this.state = { tray: [], placed: [], pile: [], holes: [] };
+    this.rev = 0;
+    this.connection = "connecting";
+    // Changes to the tree go to the server; the new state comes back to everybody.
+    this.gadget = {};
+    for (const name of ["place", "movePlaced", "remove", "clearTree", "shuffle"]) {
+      this.gadget[name] = (...args) => this.link.call(name, ...args);
+    }
+    this.me = { id: null, color: NO_COLOR };
+    this.avatars = new Map(); // everybody else, by id
+    this.drag = null;
+
+    // What I hold: "hand", "gun" (the ornament gun), "ak" or "heal".
+    this.tool = "hand";
+    this.pointer = null; // last known pointer position, anywhere on the page
+    this.over = false; // is it over the stage?
+    this.pointerGone = true; // left the window, or a finger lifted
+    this.presenceKey = "";
+    this.presenceAt = 0;
+
+    // Ornament gun. Ornaments already fired but not yet reflected in the
+    // state we hold are `inFlight`.
+    this.firing = false;
+    this.fireTimer = null;
+    this.inFlight = new Set();
+    // Noises are synthesised in the browser; the module is lazy, so no audio
+    // exists until the first shot. `wasEmpty` drives the dry-magazine thunk.
+    this.sounds = new GunSounds();
+    this.wasEmpty = null;
+
+    this.ak = { rounds: AK_ROUNDS, firing: false, nextShot: 0, burst: 0 };
+    this.heal = { charge: HEAL_CAPACITY, down: false, reloadStart: null, batch: null, sentAt: 0, shown: "" };
+
+    // The holes as drawn: the server's, with my own shots and healing laid
+    // over them until the server's state includes them. Each entry of
+    // `pendingHoles` is { ops, rev }: rev is the change number the server gave
+    // them, null until it answers.
+    this.holes = [];
+    this.pendingHoles = [];
+
+    // Ornaments in the air, by id, and those lying on the pile: { el, row, column }.
+    this.falls = new Map();
+    this.fallFrame = null;
+    this.piled = new Map();
+
+    // The tree's sway after hits: degrees, degrees a second, and a rattle 0..1.
+    this.sway = { angle: 0, speed: 0, rattle: 0 };
+    this.last = performance.now();
+
     this.onMove = (e) => this.handleMove(e);
     this.onUp = (e) => this.handleUp(e);
     this.onBlur = () => {
       this.endDrag();
-      this.stopFiring();
-      this.stopAk();
+      this.letGo();
     };
   }
 
@@ -1732,16 +2199,10 @@ class App {
         // Older browsers: the theme is picked once.
       }
     }
-
     document.body.innerHTML = "";
     const root = document.createElement("div");
     root.className = "app";
     root.innerHTML = `
-      <div class="ak-hud" id="akHud" hidden>
-        <div class="ak-rounds" id="akRounds" role="img">${`<span>${bulletSvg()}</span>`.repeat(AK_ROUNDS)}</div>
-        <span class="ak-count" id="akCount" aria-hidden="true"></span>
-        <button class="btn" id="akReload" type="button" title="Reload (R)">Reload</button>
-      </div>
       <div class="bar">
         <div class="status" id="status">Drag ornaments onto the tree</div>
         <div class="actions">
@@ -1765,8 +2226,21 @@ class App {
         <button class="btn gun-btn" id="akToggle" type="button" aria-pressed="false">
           Toggle ak47<span class="dot" aria-hidden="true"></span>
         </button>
+        <button class="btn gun-btn" id="healToggle" type="button" aria-pressed="false">
+          Toggle heal<span class="dot" aria-hidden="true"></span>
+        </button>
         <span class="gun-hint" id="gunHint" hidden></span>
-        <button class="btn sound-btn" id="soundToggle" type="button" aria-pressed="true" hidden>${soundSvg(true)}<span id="soundLabel">Sound on</span></button>
+        <button class="btn sound-btn" id="soundToggle" type="button" aria-pressed="true">${soundSvg(true)}<span id="soundLabel">Sound on</span></button>
+      </div>
+      <div class="ak-hud" id="akHud" hidden>
+        <div class="ak-rounds" id="akRounds" role="img">${`<span>${bulletSvg()}</span>`.repeat(AK_ROUNDS)}</div>
+        <span class="ak-count" id="akCount" aria-hidden="true"></span>
+        <button class="btn" id="akReload" type="button" title="Reload (R)">Reload</button>
+      </div>
+      <div class="ak-hud" id="healHud" hidden>
+        <div class="heal-meter" id="healMeter" role="img"><span id="healFill"></span></div>
+        <span class="ak-count wide" id="healCount" aria-hidden="true"></span>
+        <button class="btn" id="healReload" type="button" title="Reload (R)">Reload</button>
       </div>
       <div class="tray" id="tray">
         <div class="pile" id="pile"></div>
@@ -1776,150 +2250,313 @@ class App {
     `;
     document.body.appendChild(root);
 
-    const gun = document.createElement("div");
-    gun.className = "gun-holder";
-    gun.id = "gunHolder";
-    gun.innerHTML = `<div class="gun-sway" id="gunSway">
-        <div class="gun" id="gunBody">${gunSvg()}</div>
-        <div class="flash" id="gunFlash"></div>
-      </div>`;
-    document.body.appendChild(gun);
-
-    this.fallLayer = document.createElement("div");
-    this.fallLayer.className = "fall-layer";
+    this.fallLayer = el("div", "fall-layer");
     document.body.appendChild(this.fallLayer);
+    this.world = el("div", "world");
+    this.scraps = el("div", "");
+    this.world.appendChild(this.scraps);
+    document.body.appendChild(this.world);
+    this.pistol = new Pistol(this.world, NO_COLOR);
+    this.rifle = new Rifle(this.world, this.scraps, this.sounds, NO_COLOR);
+    this.rifle.onReloaded = () => this.akReloaded();
+    this.cane = new Cane(this.world, NO_COLOR);
 
-    const ak = document.createElement("div");
-    ak.className = "ak-layer";
-    ak.hidden = true;
-    ak.innerHTML = `
-      <div class="ak-laser" id="akLaser"></div>
-      <div id="akScraps"></div>
-      <div class="ak" id="akBody">${akSvg()}</div>
-      <div class="ak-reticle" id="akReticle">${reticleSvg()}</div>`;
-    document.body.appendChild(ak);
-
-    this.stage = root.querySelector("#stage");
-    this.overlay = root.querySelector("#overlay");
-    this.emptyHint = root.querySelector("#emptyHint");
-    this.trayEl = root.querySelector("#tray");
-    this.chips = root.querySelector("#chips");
-    this.pileEl = root.querySelector("#pile");
-    this.status = root.querySelector("#status");
-    this.gunToggle = root.querySelector("#gunToggle");
-    this.gunHint = root.querySelector("#gunHint");
-    this.soundToggle = root.querySelector("#soundToggle");
-    this.gunHolder = gun;
-    this.gunSway = gun.querySelector("#gunSway");
-    this.gunBody = gun.querySelector("#gunBody");
-    this.gunFlash = gun.querySelector("#gunFlash");
-    this.shuffleBtn = root.querySelector("#shuffle");
-    this.treeRig = root.querySelector("#treeRig");
-    this.akToggle = root.querySelector("#akToggle");
-    this.akHud = root.querySelector("#akHud");
-    this.akRounds = root.querySelector("#akRounds");
-    this.akCount = root.querySelector("#akCount");
-    this.akReload = root.querySelector("#akReload");
-    this.akLayer = ak;
-    this.akLaser = ak.querySelector("#akLaser");
-    this.akScraps = ak.querySelector("#akScraps");
-    this.akBody = ak.querySelector("#akBody");
-    this.akReticle = ak.querySelector("#akReticle");
-    this.akMag = ak.querySelector("#akMag");
-    this.akBolt = ak.querySelector("#akBolt");
-    this.akFlash = ak.querySelector("#akFlash");
+    const $ = (id) => root.querySelector(`#${id}`);
+    this.stage = $("stage");
+    this.treeRig = $("treeRig");
+    this.overlay = $("overlay");
+    this.emptyHint = $("emptyHint");
+    this.trayEl = $("tray");
+    this.chips = $("chips");
+    this.pileEl = $("pile");
+    this.status = $("status");
+    this.shuffleBtn = $("shuffle");
+    this.gunToggle = $("gunToggle");
+    this.akToggle = $("akToggle");
+    this.healToggle = $("healToggle");
+    this.gunHint = $("gunHint");
+    this.soundToggle = $("soundToggle");
+    this.akHud = $("akHud");
+    this.akRounds = $("akRounds");
+    this.akCount = $("akCount");
+    this.akReload = $("akReload");
+    this.healHud = $("healHud");
+    this.healMeter = $("healMeter");
+    this.healFill = $("healFill");
+    this.healCount = $("healCount");
+    this.healReload = $("healReload");
     this.updateSoundButton();
+    this.updateAkHud();
+    this.updateHealHud();
+    this.updateStatus();
 
-    root.querySelector("#shuffle").addEventListener("click", () => {
+    this.shuffleBtn.addEventListener("click", () => {
       // For the ornament gun Shuffle is a reload, and it sounds like one.
-      if (this.gunMode) this.sounds.reload();
+      if (this.tool === "gun") this.sounds.reload();
       this.gadget.shuffle().catch((err) => console.error(err));
     });
-    root.querySelector("#clear").addEventListener("click", () => {
-      this.mendTree();
+    $("clear").addEventListener("click", () => {
       this.gadget.clearTree().catch((err) => console.error(err));
     });
-    this.gunToggle.addEventListener("click", () => {
-      this.sounds.unlock(); // a click is a gesture, so audio may start here
-      this.setGunMode(!this.gunMode);
-    });
-    this.akToggle.addEventListener("click", () => {
-      this.sounds.unlock();
-      this.setAkMode(!this.akMode);
-    });
+    for (const [button, tool] of [[this.gunToggle, "gun"], [this.akToggle, "ak"], [this.healToggle, "heal"]]) {
+      button.addEventListener("click", () => {
+        this.sounds.unlock(); // a click is a gesture, so audio may start here
+        this.setTool(this.tool === tool ? "hand" : tool);
+      });
+    }
     this.akReload.addEventListener("click", () => {
       this.sounds.unlock();
       this.reloadAk();
     });
-    window.addEventListener("keydown", (e) => {
-      if (!this.akMode || e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "r" || e.key === "R") this.reloadAk();
+    this.healReload.addEventListener("click", () => {
+      this.sounds.unlock();
+      this.reloadHeal();
     });
-    // The rifle follows the pointer over the whole page, not just the stage.
-    // Tracked even when it is put away, so it comes out on the right side.
-    for (const type of ["pointermove", "pointerdown"]) {
-      window.addEventListener(type, (e) => this.trackAk(e), { capture: true });
-    }
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key !== "r" && e.key !== "R")) return;
+      if (this.tool === "ak") this.reloadAk();
+      if (this.tool === "heal") this.reloadHeal();
+    });
     this.soundToggle.addEventListener("click", () => {
       this.sounds.unlock();
       this.sounds.setMuted(!this.sounds.muted);
       this.updateSoundButton();
     });
 
-    this.stage.addEventListener("pointerenter", (e) => {
-      if (this.gunMode) this.trackGun(e);
-    });
-    this.stage.addEventListener("pointermove", (e) => {
-      if (this.gunMode) this.trackGun(e);
-    });
+    // My pointer is followed over the whole page, not just the stage: rifles
+    // stand beside it, and everybody else sees where it is.
+    for (const type of ["pointermove", "pointerdown"]) {
+      window.addEventListener(type, (e) => this.trackPointer(e), { capture: true });
+    }
+    document.documentElement.addEventListener("pointerleave", () => (this.pointerGone = true));
+    document.addEventListener("visibilitychange", () => this.sendPresence(performance.now(), true));
+
     this.stage.addEventListener("pointerdown", (e) => {
-      if (!this.gunMode && !this.akMode) return;
+      if (this.tool === "hand") return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
       e.preventDefault();
       this.sounds.unlock(); // the first shot must not be swallowed by autoplay rules
-      if (this.akMode) {
-        this.startAk();
-        return;
-      }
-      this.trackGun(e);
-      this.startFiring();
+      this.trackPointer(e);
+      if (this.tool === "gun") this.startFiring();
+      if (this.tool === "ak") this.startAk();
+      if (this.tool === "heal") this.startHeal();
     });
     this.stage.addEventListener("pointerleave", () => {
-      this.stopFiring();
-      this.hideGun();
-      this.stopAk();
-      this.ak.over = false;
+      this.letGo();
+      this.over = false;
     });
     for (const type of ["pointerup", "pointercancel"]) {
-      window.addEventListener(type, () => {
-        this.stopFiring();
-        this.stopAk();
+      window.addEventListener(type, (e) => {
+        this.letGo();
+        if (e.pointerType !== "mouse") this.pointerGone = true; // a lifted finger points at nothing
       });
     }
 
     window.addEventListener("blur", this.onBlur);
     window.addEventListener("resize", () => this.renderPile());
 
-    // Prime the audio on the very first interaction anywhere, not just with a gun
-    // out: browsers (and iOS above all) only let sound start from a gesture,
-    // and this is the most reliable one we are given.
+    // Prime the audio on the very first interaction anywhere, not just with a
+    // tool out: browsers (and iOS above all) only let sound start from a
+    // gesture, and this is the most reliable one we are given.
     document.addEventListener("pointerdown", () => this.sounds.unlock(), { once: true, capture: true });
+
+    const loop = (now) => {
+      requestAnimationFrame(loop);
+      this.frame(now);
+    };
+    requestAnimationFrame(loop);
+    this.render(); // the empty box says why it is empty until the tree arrives
+  }
+
+  trackPointer(e) {
+    const r = this.stage.getBoundingClientRect();
+    this.pointer = { x: e.clientX, y: e.clientY };
+    this.over = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    this.pointerGone = false;
+  }
+
+  // The trigger (or the cane) is released.
+  letGo() {
+    this.stopFiring();
+    this.stopAk();
+    this.heal.down = false;
+  }
+
+  setTool(tool) {
+    if (tool === this.tool) return;
+    this.letGo();
+    // A reload cut short by putting the tool away still counts.
+    if (this.rifle.reloadStart !== null) {
+      this.rifle.reloadStart = null;
+      this.akReloaded();
+    }
+    if (this.heal.reloadStart !== null) this.healReloaded();
+    this.tool = tool;
+    this.rifle.y = null; // comes out level with the pointer instead of gliding there
+    for (const [name, button] of [["gun", this.gunToggle], ["ak", this.akToggle], ["heal", this.healToggle]]) {
+      const on = tool === name;
+      document.body.classList.toggle(`${name}-mode`, on);
+      button.classList.toggle("on", on);
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    this.akHud.hidden = tool !== "ak";
+    this.healHud.hidden = tool !== "heal";
+    this.updateAkHud();
+    this.updateHealHud(true);
+  }
+
+  // --- The connection, and everybody else ---------------------------------
+
+  setConnection(status) {
+    if (status === this.connection) return;
+    this.connection = status;
+    if (status !== "online") {
+      for (const a of this.avatars.values()) a.remove();
+      this.avatars.clear();
+    }
+    this.render();
+  }
+
+  welcome(msg) {
+    this.me = { id: msg.id, color: safeColor(msg.color) };
+    this.pistol.setColor(this.me.color);
+    this.rifle.setColor(this.me.color);
+    this.cane.setColor(this.me.color);
+    for (const a of this.avatars.values()) a.remove();
+    this.avatars.clear();
+    for (const p of msg.players) if (p.id !== this.me.id) this.avatars.set(p.id, new Avatar(this, p));
+    // Whatever I did while disconnected is lost: start again from the server's tree.
+    this.pendingHoles = [];
+    this.heal.batch = null;
+    this.inFlight.clear();
+    for (const [id, fall] of [...this.falls]) if (fall.pending) this.endFall(id);
+    this.presenceKey = "";
+    this.receiveState(msg);
+  }
+
+  receiveState({ rev, state }) {
+    this.rev = rev;
+    // My changes that this state already includes are no longer mine to draw.
+    this.pendingHoles = this.pendingHoles.filter((b) => b.rev === null || b.rev > rev);
+    this.state = { tray: [], placed: [], pile: [], holes: [], ...state };
+    // Ornaments the box no longer holds are no longer in flight.
+    const tray = this.state.tray;
+    for (const id of [...this.inFlight]) {
+      if (!tray.some((o) => o.id === id)) this.inFlight.delete(id);
+    }
+    this.rebuildHoles();
+    this.render();
+  }
+
+  receivePlayers({ players, gone }) {
+    const before = this.avatars.size;
+    for (const p of players) {
+      if (p.id === this.me.id) continue;
+      const a = this.avatars.get(p.id);
+      if (a) a.update(p);
+      else this.avatars.set(p.id, new Avatar(this, p));
+    }
+    for (const id of gone) {
+      this.avatars.get(id)?.remove();
+      this.avatars.delete(id);
+    }
+    if (this.avatars.size !== before) this.updateStatus();
+  }
+
+  receiveFx(msg) {
+    const a = this.avatars.get(msg.from);
+    if (a) a.fx(msg, performance.now(), this.akStand());
+  }
+
+  // Tells everybody else where my pointer is and what I am doing with it.
+  sendPresence(now, force = false) {
+    if (!this.link || !this.link.open || (!force && now - this.presenceAt < PRESENCE_MS)) return;
+    const r = this.stage.getBoundingClientRect();
+    const p = this.pointer || { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    const msg = {
+      t: "p",
+      x: round4((p.x - r.left) / r.width),
+      y: round4((p.y - r.top) / r.height),
+      tool: this.tool,
+      over: this.over,
+      down: this.tool === "gun" ? this.firing : this.tool === "ak" ? this.ak.firing : this.healing(),
+      empty:
+        this.tool === "gun" ? !this.ammo().length : this.tool === "ak" ? this.ak.rounds === 0 : this.heal.charge <= 0,
+      hidden: !this.pointer || this.pointerGone || document.hidden,
+    };
+    const key = JSON.stringify(msg);
+    if (key === this.presenceKey) return;
+    this.presenceKey = key;
+    this.presenceAt = now;
+    this.link.send(msg);
+  }
+
+  updateStatus() {
+    if (!this.status) return;
+    if (this.connection !== "online") {
+      this.status.textContent =
+        this.connection === "connecting" ? "Connecting to the shared tree…" : "Can't reach the shared tree — retrying…";
+      return;
+    }
+    const { tray, placed, pile } = this.state;
+    const people = this.avatars.size + 1;
+    const parts =
+      placed.length || pile.length
+        ? [`${placed.length} on the tree`, `${tray.length} in the box`, ...(pile.length ? [`${pile.length} on the pile`] : [])]
+        : ["Drag ornaments onto the tree"];
+    if (people > 1) parts.push(`${people} people here`);
+    this.status.textContent = parts.join(" · ");
+  }
+
+  // --- Once a frame ---------------------------------------------------------
+
+  frame(now) {
+    const dt = clamp((now - this.last) / 1000, 0, 0.05);
+    this.last = now;
+    const stand = this.akStand();
+    const here = !!this.pointer && !this.pointerGone;
+
+    this.pistol.show(this.tool === "gun" && this.over && here);
+    if (this.pointer) this.pistol.place(this.pointer.x, this.pointer.y);
+    this.rifle.show(this.tool === "ak");
+    if (this.tool === "ak") this.tickAk(now, dt, stand);
+    this.cane.show(this.tool === "heal" && this.over && here);
+    if (this.tool === "heal") this.tickHeal(now, dt, stand.rect);
+
+    for (const a of this.avatars.values()) a.frame(now, dt, stand);
+    this.swayTree(dt);
+    this.sendPresence(now);
+    this.flushHeal(now);
+  }
+
+  // Where rifles stand. The muzzle is just outside the stage when the page is
+  // wide enough for that, so the whole stage is in front of it; on a narrow
+  // page it moves in, and at worst its stock hangs off the edge of the screen.
+  akStand() {
+    const rect = this.stage.getBoundingClientRect();
+    const center = { x: rect.left + rect.width * TREE_CENTER.x, y: rect.top + rect.height * TREE_CENTER.y };
+    const outside = rect.width / 2 + 8;
+    const length = clamp(center.x - outside - 8, 120, 240);
+    const reach = Math.min(outside, Math.max(rect.width * TREE_HALF_WIDTH + 12, center.x - length - 4));
+    return { rect, center, reach, scale: length / AK_LENGTH };
+  }
+
+  swayTree(dt) {
+    const s = this.sway;
+    s.rattle *= Math.exp(-dt / 0.12);
+    for (let left = dt; left > 0; left -= 0.004) {
+      const step = Math.min(left, 0.004);
+      s.speed += (-1900 * s.angle - 9 * s.speed) * step;
+      s.angle += s.speed * step;
+    }
+    const rattle = () => (Math.random() - 0.5) * 5 * s.rattle;
+    this.treeRig.style.transform =
+      Math.abs(s.angle) + Math.abs(s.speed) / 44 + s.rattle > 0.02
+        ? `translate(${rattle()}px, ${rattle()}px) rotate(${s.angle}deg)`
+        : "";
   }
 
   // --- Ornament gun -----------------------------------------------------
-
-  setGunMode(on) {
-    if (on && this.akMode) this.setAkMode(false);
-    this.gunMode = !!on;
-    document.body.classList.toggle("gun-mode", this.gunMode);
-    this.gunToggle.classList.toggle("on", this.gunMode);
-    this.gunToggle.setAttribute("aria-pressed", this.gunMode ? "true" : "false");
-    if (!this.gunMode) {
-      this.stopFiring();
-      this.hideGun();
-    }
-    this.updateGunState();
-  }
 
   // The ornaments still loaded in the magazine.
   ammo() {
@@ -1928,35 +2565,45 @@ class App {
   }
 
   updateGunState() {
-    const empty = this.gunMode && this.ammo().length === 0;
+    const tool = this.tool;
+    const empty = tool === "gun" && this.ammo().length === 0;
 
     // Just ran dry: a hollow thunk, once.
     if (empty && this.wasEmpty === false) this.sounds.empty();
     this.wasEmpty = empty;
 
-    this.gunSway.classList.toggle("empty", empty);
+    this.pistol.setEmpty(empty);
     this.shuffleBtn.classList.toggle("reload", empty);
 
-    const armed = this.gunMode || this.akMode;
-    const reloading = this.akMode && this.ak.reloadStart !== null;
-    const akEmpty = this.akMode && !reloading && this.ak.rounds === 0;
-    this.gunHint.hidden = !armed;
-    this.soundToggle.hidden = !armed;
-    this.gunHint.classList.toggle("warn", empty || akEmpty);
+    const akReloading = tool === "ak" && this.rifle.reloadStart !== null;
+    const akEmpty = tool === "ak" && !akReloading && this.ak.rounds === 0;
+    const healReloading = tool === "heal" && this.heal.reloadStart !== null;
+    const healEmpty = tool === "heal" && !healReloading && this.heal.charge <= 0;
+    this.gunHint.hidden = tool === "hand";
+    this.gunHint.classList.toggle("warn", empty || akEmpty || healEmpty);
     this.gunHint.textContent = empty
       ? "Out of ornaments — press Shuffle to reload"
       : akEmpty
         ? "Out of bullets — press Reload"
-        : reloading
-          ? "Reloading…"
-          : "Hold over the tree to fire";
+        : healEmpty
+          ? "Out of healing — press Reload"
+          : akReloading
+            ? "Reloading…"
+            : healReloading
+              ? "The ivy is growing back…"
+              : tool === "heal"
+                ? "Hold over holes in the tree to heal them"
+                : "Hold over the tree to fire";
 
-    this.emptyHint.innerHTML = armed
-      ? "Aim at the tree<br>and hold to fire."
-      : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
+    this.emptyHint.innerHTML =
+      tool === "heal"
+        ? "Hold the cane over a hole<br>to heal it."
+        : tool !== "hand"
+          ? "Aim at the tree<br>and hold to fire."
+          : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
     // Over a tree that is already shot up, the hint is only in the way.
     const { placed = [] } = this.state;
-    this.emptyHint.style.display = placed.length || (this.akMode && this.holes.length) ? "none" : "block";
+    this.emptyHint.style.display = placed.length || (tool !== "hand" && this.holes.length) ? "none" : "block";
 
     // Keeps the sound button honest: it can turn into "No sound" the first
     // time the browser refuses to play.
@@ -1972,29 +2619,16 @@ class App {
     this.soundToggle.innerHTML = `${soundSvg(on && !blocked)}<span id="soundLabel">${label}</span>`;
     this.soundToggle.title = blocked
       ? "This browser is blocking audio in this view"
-      : "Gun sounds on or off";
-  }
-
-  showGun() {
-    this.gunHolder.classList.add("visible");
-  }
-
-  hideGun() {
-    this.gunHolder.classList.remove("visible");
-  }
-
-  trackGun(e) {
-    this.pointer = { x: e.clientX, y: e.clientY };
-    this.showGun();
-    this.gunHolder.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
+      : "Sounds on or off";
   }
 
   startFiring() {
-    if (!this.gunMode) return;
+    if (this.tool !== "gun") return;
     if (!this.ammo().length) {
       // Dry fire: a short click, no ornament.
-      pulse(this.gunBody, "click", "recoil");
+      this.pistol.click();
       this.sounds.dryClick();
+      this.link.send({ t: "fx", kind: "dry", tool: "gun" });
       this.updateGunState();
       return;
     }
@@ -2014,7 +2648,7 @@ class App {
 
   // One shot: stick the next ornament from the box where the muzzle is aimed.
   shoot() {
-    if (!this.gunMode || !this.pointer) {
+    if (this.tool !== "gun" || !this.pointer) {
       this.stopFiring();
       return;
     }
@@ -2036,9 +2670,9 @@ class App {
 
     const item = ammo[0];
     this.inFlight.add(item.id);
-    pulse(this.gunBody, "recoil", "click");
-    pulse(this.gunFlash, "on");
+    this.pistol.recoil();
     this.sounds.shot();
+    this.link.send({ t: "fx", kind: "gun" });
 
     let sent;
     try {
@@ -2069,55 +2703,28 @@ class App {
     this.updateGunState();
   }
 
+  // An ornament leaves the box (or the pile) for the tree. It is gone from the
+  // box at once rather than when the server answers, so quick taps each take a
+  // different one; it comes back if the server says no.
+  sendOff(id, action) {
+    this.inFlight.add(id);
+    this.render();
+    const back = () => {
+      this.inFlight.delete(id);
+      this.render();
+    };
+    action.then(({ value }) => value || back(), back);
+  }
+
   // --- ak47 -------------------------------------------------------------
-  //
-  // The rifle stands beside the tree at a fixed distance, on the side the
-  // pointer is on and level with it. At rest it points at the middle of the
-  // tree; while firing it points at the reticle. Everything that moves is drawn
-  // by poseAk(), once a frame for as long as the mode is on.
-
-  setAkMode(on) {
-    if (on && this.gunMode) this.setGunMode(false);
-    this.akMode = !!on;
-    document.body.classList.toggle("ak-mode", this.akMode);
-    this.akToggle.classList.toggle("on", this.akMode);
-    this.akToggle.setAttribute("aria-pressed", this.akMode ? "true" : "false");
-    this.akLayer.hidden = !this.akMode;
-    this.akHud.hidden = !this.akMode;
-
-    const ak = this.ak;
-    cancelAnimationFrame(ak.frame);
-    if (this.akMode) {
-      ak.y = null; // start level with the pointer instead of gliding there
-      ak.last = performance.now();
-      const loop = (now) => {
-        ak.frame = requestAnimationFrame(loop);
-        this.tickAk(now);
-      };
-      this.poseAk(0);
-      ak.frame = requestAnimationFrame(loop);
-    } else {
-      this.stopAk();
-      if (ak.reloadStart !== null) this.finishAkReload();
-      Object.assign(ak, { slide: 0, kick: 0, climb: 0, flash: 0, shake: 0, shakeSpeed: 0, jitter: 0, aimUntil: 0 });
-      this.treeRig.style.transform = "";
-      this.akScraps.replaceChildren();
-    }
-    this.updateAkHud();
-  }
-
-  trackAk(e) {
-    const r = this.stage.getBoundingClientRect();
-    this.ak.pointer = { x: e.clientX, y: e.clientY };
-    this.ak.over = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
-  }
 
   startAk() {
     const ak = this.ak;
-    if (ak.reloadStart !== null) return;
+    if (this.rifle.reloadStart !== null) return;
     if (!ak.rounds) {
-      ak.climb = -0.09; // the trigger jerks the muzzle down, and nothing happens
+      this.rifle.climb = -0.09; // the trigger jerks the muzzle down, and nothing happens
       this.sounds.dryClick();
+      this.link.send({ t: "fx", kind: "dry", tool: "ak" });
       return;
     }
     ak.firing = true;
@@ -2131,31 +2738,39 @@ class App {
   }
 
   reloadAk() {
-    const ak = this.ak;
-    if (!this.akMode || ak.reloadStart !== null || ak.rounds === AK_ROUNDS) return;
+    if (this.tool !== "ak" || this.rifle.reloadStart !== null || this.ak.rounds === AK_ROUNDS) return;
     this.stopAk();
-    ak.aimUntil = 0;
-    ak.reloadStart = performance.now();
-    ak.reloadBeat = 0;
+    this.rifle.reload(performance.now());
+    this.link.send({ t: "fx", kind: "reload", tool: "ak" });
     this.updateAkHud();
   }
 
-  finishAkReload() {
-    this.ak.reloadStart = null;
+  akReloaded() {
     this.ak.rounds = AK_ROUNDS;
     this.updateAkHud();
   }
 
   // The bullets at the top right, the Reload button and the hint text.
   updateAkHud() {
-    const { rounds, reloadStart } = this.ak;
-    [...this.akRounds.children].forEach((el, i) => el.classList.toggle("spent", i >= rounds));
+    const { rounds } = this.ak;
+    const reloading = this.rifle.reloadStart !== null;
+    [...this.akRounds.children].forEach((e, i) => e.classList.toggle("spent", i >= rounds));
     this.akRounds.setAttribute("aria-label", `${rounds} of ${AK_ROUNDS} bullets left`);
     this.akCount.textContent = rounds;
     this.akCount.classList.toggle("warn", rounds === 0);
-    this.akReload.disabled = reloadStart !== null || rounds === AK_ROUNDS;
-    this.akReload.classList.toggle("reload", rounds === 0 && reloadStart === null);
+    this.akReload.disabled = reloading || rounds === AK_ROUNDS;
+    this.akReload.classList.toggle("reload", rounds === 0 && !reloading);
     this.updateGunState();
+  }
+
+  tickAk(now, dt, stand) {
+    if (this.ak.firing && now >= this.ak.nextShot) this.shootAk(now);
+    this.rifle.pose(dt, now, stand, {
+      pointer: this.pointer,
+      over: this.over && !this.pointerGone,
+      aiming: this.ak.firing,
+      empty: this.ak.rounds === 0,
+    });
   }
 
   // One round. It goes exactly where the reticle is, then wanders a little more
@@ -2163,40 +2778,19 @@ class App {
   shootAk(now) {
     const ak = this.ak;
     ak.nextShot = now + AK_FIRE_INTERVAL;
-    ak.aimUntil = now + 140;
-    this.poseAk(0, true); // be on target before the muzzle flashes
+    const stand = this.akStand();
+    const pointer = this.pointer || stand.center;
+    this.rifle.pose(0, now, stand, { pointer, over: this.over, aiming: true, empty: false }, true);
 
     ak.rounds--;
     const spread = Math.min(ak.burst++, 6) * 1.6;
     const to = {
-      x: ak.pointer.x + (Math.random() - 0.5) * 2 * spread,
-      y: ak.pointer.y + (Math.random() - 0.5) * 2 * spread,
+      x: pointer.x + (Math.random() - 0.5) * 2 * spread,
+      y: pointer.y + (Math.random() - 0.5) * 2 * spread,
     };
-    const { muzzle, ejector, face, scale } = ak.pose;
-
-    const tracer = document.createElement("div");
-    tracer.className = "ak-tracer";
-    this.akScraps.appendChild(tracer);
-    this.stretch(tracer, muzzle, to);
-    tracer.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90 }).onfinish = () => tracer.remove();
-
-    fling(this.akScraps, {
-      ...ejector,
-      vx: -face * (60 + Math.random() * 70),
-      vy: -260 - Math.random() * 90,
-      spin: face * -(500 + Math.random() * 600),
-      ms: 800,
-      width: 4 * scale + 1,
-      height: 12 * scale + 1,
-      color: "linear-gradient(90deg, #f3cf6a, #a87a1e)",
-    });
-
-    ak.kick = 11;
-    ak.climb = 0.035 + Math.random() * 0.025;
-    ak.flash = 1;
-    ak.flashSize = 0.8 + Math.random() * 0.5;
+    this.rifle.fire(to, now);
     this.sounds.rifleShot();
-    this.hitTree(to, face);
+    this.shotLanded(to, this.rifle.at.face, stand.rect);
 
     if (!ak.rounds) {
       this.stopAk();
@@ -2205,46 +2799,81 @@ class App {
     this.updateAkHud();
   }
 
-  // A bullet arrives at a point on the page. An ornament there falls off; if the
-  // tree is there, it loses a piece and shakes, away from the rifle.
-  hitTree({ x: px, y: py }, face) {
-    const rect = this.stage.getBoundingClientRect();
-    const x = ((px - rect.left) / rect.width) * 100;
-    const y = ((py - rect.top) / rect.height) * 100;
-
-    // The front-most ornament in the way comes off; the bullet carries on.
-    const ornament = this.state.placed.findLast(
+  // The front-most ornament at (x, y), in the tree's 0..100 units.
+  ornamentAt(x, y) {
+    return this.state.placed.findLast(
       (p) =>
         !this.falls.has(p.id) &&
         Math.hypot(p.x * 100 - x, ((p.y * 100 - y) * 6) / 5) < (BASE_WIDTH * (p.size || 1)) / 2
     );
+  }
+
+  // My bullet lands at a point on the page. What it does shows here at once,
+  // and goes to the server, which passes the shot on to everybody else.
+  shotLanded(to, face, rect) {
+    const fx = (to.x - rect.left) / rect.width;
+    const fy = (to.y - rect.top) / rect.height;
+    const x = fx * 100;
+    const y = fy * 100;
+
+    const ornament = this.ornamentAt(x, y);
     if (ornament) {
       this.knockOff(ornament, face);
-      this.scatter(px, py, face, 5, [ornament.main, ornament.accent]);
+      this.scatter(to.x, to.y, face, 5, [ornament.main, ornament.accent]);
     }
-    if (!bulletHitsTree(x, y)) return;
-
-    // Shooting into a hole tears it wider instead of stacking up new ones.
-    const old = this.holes.find((h) => Math.hypot(h.x - x, ((h.y - y) * 6) / 5) < h.r * 0.5);
-    if (old) {
-      old.r = Math.min(old.r + 0.45, 6);
-    } else {
-      const jag = Array.from({ length: 11 }, (_, i) => (i % 2 ? 0.72 : 1) + Math.random() * 0.3);
-      this.holes.push({ x, y, r: 2.1 + Math.random() * 0.8, jag });
+    const hit = bulletHitsTree(x, y);
+    let hole = null;
+    if (hit) {
+      // Shooting into a hole tears it wider instead of stacking up new ones.
+      const old = this.holes.find((h) => Math.hypot(h.x - x, ((h.y - y) * 6) / 5) < h.r * 0.5);
+      hole = old
+        ? { kind: "grow", id: old.id }
+        : {
+            kind: "hole",
+            id: randomId(),
+            x: round4(x),
+            y: round4(y),
+            r: round4(2.1 + Math.random() * 0.8),
+            seed: Math.floor(Math.random() * 2 ** 31),
+          };
+      this.treeHit(to, face, y);
     }
-    this.renderHoles();
+    const batch = this.changeHoles(hole ? [hole] : []);
+    const shot = { x: round4(fx), y: round4(fy), hit, hole, knock: ornament ? ornament.id : null };
+    this.link.call("shoot", shot).then(
+      ({ value, rev }) => {
+        this.confirmHoles(batch, rev);
+        if (ornament && !value.knocked) this.unknock(ornament.id);
+      },
+      () => {
+        this.confirmHoles(batch, null);
+        if (ornament) this.unknock(ornament.id);
+      }
+    );
+  }
 
-    const ak = this.ak;
-    ak.shakeSpeed += face * (75 + (100 - y) * 0.6); // a hit near the top has more leverage
-    ak.jitter = 1;
+  // Somebody else's bullet lands. The holes it made come with the server's
+  // state; here it only splinters, shakes and knocks.
+  bulletLanded(to, face, { hit, knocked }) {
+    if (knocked) {
+      const item = this.state.placed.find((p) => p.id === knocked);
+      if (item) this.knockOff(item, face);
+    }
+    if (hit) this.treeHit(to, face, ((to.y - this.stage.getBoundingClientRect().top) / this.stage.offsetHeight) * 100);
+  }
 
-    this.scatter(px, py, face, 8, ["#41915c", "#2b7a45", "#57b277", "#a8713f", "#d9a066"]);
+  // The tree is hit at a point on the page, at height y (0..100) on the tree.
+  // It shakes away from the rifle, harder the higher it was hit.
+  treeHit(to, face, y) {
+    this.sway.speed += face * (75 + (100 - y) * 0.6);
+    this.sway.rattle = 1;
+    this.scatter(to.x, to.y, face, 8, ["#41915c", "#2b7a45", "#57b277", "#a8713f", "#d9a066"]);
   }
 
   // Splinters flying off a hit.
   scatter(x, y, face, count, colors) {
     for (let i = 0; i < count; i++) {
-      fling(this.akScraps, {
+      fling(this.scraps, {
         x,
         y,
         vx: (Math.random() - 0.5) * 320 + face * 50,
@@ -2258,15 +2887,157 @@ class App {
     }
   }
 
+  // --- Heal ------------------------------------------------------------
+
+  healing() {
+    const h = this.heal;
+    return this.tool === "heal" && h.down && this.over && h.reloadStart === null && h.charge > 0;
+  }
+
+  startHeal() {
+    if (this.heal.reloadStart !== null) return;
+    this.heal.down = true;
+  }
+
+  reloadHeal() {
+    const h = this.heal;
+    if (this.tool !== "heal" || h.reloadStart !== null || h.charge >= HEAL_CAPACITY) return;
+    h.down = false;
+    h.reloadStart = performance.now();
+    this.cane.reload();
+    this.sounds.chime();
+    this.link.send({ t: "fx", kind: "reload", tool: "heal" });
+    this.updateHealHud(true);
+  }
+
+  healReloaded() {
+    this.heal.reloadStart = null;
+    this.heal.charge = HEAL_CAPACITY;
+    this.updateHealHud(true);
+  }
+
+  // The meter at the top right. Runs every frame while healing, so it only
+  // touches the rest of the page when something besides the meter changed.
+  updateHealHud(force = false) {
+    const h = this.heal;
+    const share = h.charge / HEAL_CAPACITY;
+    const reloading = h.reloadStart !== null;
+    this.healFill.style.width = `${(share * 100).toFixed(1)}%`;
+    this.healCount.textContent = `${Math.ceil(share * 100)}%`;
+    const shown = `${share <= 0}${reloading}${share >= 1}`;
+    if (!force && shown === h.shown) return;
+    h.shown = shown;
+    this.healMeter.setAttribute("aria-label", `${Math.ceil(share * 100)}% of healing left`);
+    this.healCount.classList.toggle("warn", share <= 0);
+    this.healReload.disabled = reloading || share >= 1;
+    this.healReload.classList.toggle("reload", share <= 0 && !reloading);
+    this.updateGunState();
+  }
+
+  tickHeal(now, dt, rect) {
+    const h = this.heal;
+    if (h.reloadStart !== null && now - h.reloadStart >= HEAL_RELOAD_MS) this.healReloaded();
+    const active = this.healing();
+    if (this.pointer) this.cane.place(this.pointer.x, this.pointer.y);
+    this.cane.set(active, h.charge <= 0 && h.reloadStart === null);
+    if (!active) return;
+
+    // Close the holes near the tip, as far as the charge goes.
+    const op = {
+      kind: "heal",
+      x: round4(((this.pointer.x - rect.left) / rect.width) * 100),
+      y: round4(((this.pointer.y - rect.top) / rect.height) * 100),
+      dr: round4(HEAL_RATE * dt),
+    };
+    const cost = applyHoleOp(this.holes.map((hole) => ({ ...hole })), op);
+    if (cost > h.charge) op.dr = round4(op.dr * (h.charge / cost));
+    const closed = cost ? applyHoleOp(this.holes, op) : 0;
+    this.sparkle(this.pointer.x, this.pointer.y, dt, closed ? 34 : 8);
+    if (!closed) return;
+
+    h.charge = Math.max(0, h.charge - closed);
+    if (!h.batch) h.batch = this.changeHoles([]);
+    h.batch.ops.push(op);
+    this.renderHoles();
+    this.updateHealHud();
+  }
+
+  // Healing goes to the server a few times a second, not every frame.
+  flushHeal(now) {
+    const h = this.heal;
+    if (!h.batch || !h.batch.ops.length || now - h.sentAt < HEAL_FLUSH_MS) return;
+    const batch = h.batch;
+    h.batch = null;
+    h.sentAt = now;
+    this.link.call("heal", batch.ops).then(
+      ({ rev }) => this.confirmHoles(batch, rev),
+      () => this.confirmHoles(batch, null)
+    );
+  }
+
+  // Green sparks rising from the cane's tip, `rate` a second on average.
+  sparkle(x, y, dt, rate) {
+    for (let n = rate * dt + Math.random(); n >= 1; n--) {
+      const s = el("i", "sparkle");
+      this.scraps.appendChild(s);
+      const dx = (Math.random() - 0.5) * 40;
+      const up = 30 + Math.random() * 40;
+      s.animate(
+        [
+          { transform: `translate(${x}px, ${y}px) scale(1)`, opacity: 1 },
+          { transform: `translate(${x + dx}px, ${y - up}px) scale(0.3)`, opacity: 0 },
+        ],
+        { duration: 500 + Math.random() * 400, easing: "ease-out" }
+      ).onfinish = () => s.remove();
+    }
+  }
+
+  // --- Holes -------------------------------------------------------------
+
+  // Applies my own changes to the holes now, and keeps them until the server's
+  // state includes them (see receiveState and confirmHoles).
+  changeHoles(ops) {
+    for (const op of ops) applyHoleOp(this.holes, op);
+    const batch = { ops: [...ops], rev: null };
+    this.pendingHoles.push(batch);
+    if (ops.length) this.renderHoles();
+    return batch;
+  }
+
+  // The server has done them (as change `rev`), or failed to (rev null).
+  confirmHoles(batch, rev) {
+    batch.rev = rev;
+    if (rev === null || rev <= this.rev) {
+      this.pendingHoles = this.pendingHoles.filter((b) => b !== batch);
+      this.rebuildHoles();
+    }
+  }
+
+  rebuildHoles() {
+    const holes = (this.state.holes || []).map((h) => ({ ...h }));
+    for (const batch of this.pendingHoles) for (const op of batch.ops) applyHoleOp(holes, op);
+    this.holes = holes;
+    this.renderHoles();
+  }
+
+  renderHoles() {
+    const draw = (id, scale) =>
+      this.treeRig.querySelector(id).setAttribute("d", this.holes.map((h) => holePath(h, scale)).join(""));
+    draw("#holeScorch", 1.5);
+    draw("#holeWood", 1.2);
+    draw("#holeCut", 1);
+  }
+
   // --- Falling ornaments ------------------------------------------------
   //
   // Where an ornament ends up (box or pile) is settled in the stored state at
   // once; the fall is only drawn. Meanwhile its place is kept empty (.incoming).
 
-  // Shot off the tree.
+  // Shot off the tree, by me or by somebody else. Until the state without it on
+  // the tree arrives, the fall is `pending`: the ornament is still hung there.
   knockOff(item, face) {
     const el = this.overlay.querySelector(`[data-id="${item.id}"]`);
-    if (!el) return;
+    if (!el || this.falls.has(item.id)) return;
     el.style.opacity = 0;
     const fall = this.drop(item, el, {
       vy: -200 - Math.random() * 160,
@@ -2274,14 +3045,12 @@ class App {
       turn: (item.rot || 0) + face * 360,
     });
     fall.pending = true;
-    this.gadget.remove(item.id).then(
-      () => { fall.pending = false; },
-      (err) => {
-        console.error(err);
-        this.endFall(item.id);
-        this.render();
-      }
-    );
+  }
+
+  // It did not come off after all (somebody else had it first).
+  unknock(id) {
+    this.endFall(id);
+    this.render();
   }
 
   // Starts a fall from where `el` is now to wherever the ornament belongs.
@@ -2404,6 +3173,7 @@ class App {
         taken.add(`${row},${column}`);
       }
       p.el.classList.toggle("incoming", this.falls.has(o.id));
+      p.el.style.visibility = this.inFlight.has(o.id) ? "hidden" : "";
       p.el.style.zIndex = 100 - p.row;
       p.el.style.transform =
         `translate(${(p.column * PILE_STEP) / 2}px, ${-p.row * PILE_ROW}px) rotate(${o.rot || 0}deg)`;
@@ -2412,198 +3182,23 @@ class App {
     this.trayEl.style.marginTop = top < 0 ? "" : `${top * PILE_ROW + PILE_ORNAMENT}px`;
   }
 
-  renderHoles() {
-    const draw = (id, scale) =>
-      this.treeRig.querySelector(id).setAttribute("d", this.holes.map((h) => holePath(h, scale)).join(""));
-    draw("#holeScorch", 1.5);
-    draw("#holeWood", 1.2);
-    draw("#holeCut", 1);
-  }
-
-  mendTree() {
-    this.holes = [];
-    this.renderHoles();
-    this.updateGunState();
-  }
-
-  // Lays a thin horizontal element (laser, tracer) between two points.
-  stretch(el, from, to) {
-    const dx = to.x - from.x;
-    const dy = to.y - from.y;
-    el.style.width = `${Math.hypot(dx, dy)}px`;
-    el.style.transform = `translate(${from.x}px, ${from.y}px) rotate(${Math.atan2(dy, dx)}rad)`;
-  }
-
-  tickAk(now) {
-    const ak = this.ak;
-    const dt = clamp((now - ak.last) / 1000, 0, 0.05);
-    ak.last = now;
-
-    if (ak.reloadStart !== null) {
-      const done = (now - ak.reloadStart) / AK_RELOAD_MS;
-      const beat = AK_RELOAD_BEATS[ak.reloadBeat];
-      if (beat && done >= beat[0]) {
-        ak.reloadBeat++;
-        ak.kick = 4;
-        this.sounds.clack(beat[1]);
-      }
-      if (done >= 1) this.finishAkReload();
-    }
-    if (ak.firing && now >= ak.nextShot) this.shootAk(now);
-    this.poseAk(dt);
-  }
-
-  // Where the rifle stands. Its muzzle is just outside the stage when the page
-  // is wide enough for that, so the whole stage is in front of it; on a narrow
-  // page it moves in, and at worst its stock hangs off the edge of the screen.
-  akStand() {
-    const rect = this.stage.getBoundingClientRect();
-    const center = { x: rect.left + rect.width * TREE_CENTER.x, y: rect.top + rect.height * TREE_CENTER.y };
-    const outside = rect.width / 2 + 8;
-    const length = clamp(center.x - outside - 8, 120, 240);
-    const reach = Math.min(outside, Math.max(rect.width * TREE_HALF_WIDTH + 12, center.x - length - 4));
-    return { rect, center, reach, scale: length / AK_LENGTH };
-  }
-
-  // Moves everything on by `dt` seconds and draws it. `snap` puts the rifle
-  // straight on its target instead of easing towards it.
-  poseAk(dt, snap = false) {
-    const ak = this.ak;
-    const now = performance.now();
-    const { rect, center, reach, scale } = this.akStand();
-    const pointer = ak.pointer || center;
-    const follow = (seconds) => (snap ? 1 : 1 - Math.exp(-dt / seconds));
-
-    // Which side, with a few pixels of slack so it cannot flicker in the middle.
-    const side = Math.abs(pointer.x - center.x) < 4 ? ak.side : Math.sign(pointer.x - center.x);
-    const flipped = side !== ak.side;
-    if (flipped) {
-      ak.side = side;
-      ak.slide = 1; // comes in from outside instead of crossing the tree
-    }
-    const face = -side;
-
-    // Off the stage (at the Reload button, say) it waits a little way in from the
-    // corners, so that it is not hidden behind the ammo or lying on the box.
-    const inset = ak.over ? 0 : 70;
-    const level = clamp(pointer.y, rect.top + inset, rect.bottom - inset);
-    ak.y = ak.y === null ? level : ak.y + (level - ak.y) * follow(0.03);
-
-    const barrel = (AK_MUZZLE.x - AK_PIVOT.x) * scale;
-    const pivot = { x: center.x + side * (reach + barrel + ak.slide * 45), y: ak.y };
-
-    const aiming = ak.firing || now < ak.aimUntil;
-    const target = aiming ? pointer : center;
-    // Never less than a barrel's length ahead, so it cannot turn on itself.
-    const ahead = Math.max((target.x - pivot.x) * face, barrel);
-    const wanted = Math.atan2(target.y - pivot.y, ahead);
-    ak.angle += (wanted - ak.angle) * (flipped ? 1 : follow(aiming ? 0.02 : 0.08));
-
-    // Everything that settles back to rest.
-    const fade = (seconds) => Math.exp(-dt / seconds);
-    ak.slide *= fade(0.05);
-    ak.kick *= fade(0.045);
-    ak.climb *= fade(0.06);
-    ak.flash *= fade(0.028);
-    ak.jitter *= fade(0.12);
-    for (let left = dt; left > 0; left -= 0.004) {
-      const step = Math.min(left, 0.004);
-      ak.shakeSpeed += (-1900 * ak.shake - 9 * ak.shakeSpeed) * step;
-      ak.shake += ak.shakeSpeed * step;
-    }
-
-    // The magazine, the bolt, and how the rifle is held meanwhile.
-    let angle = ak.angle - ak.climb;
-    let bob = 0;
-    let bolt = Math.min(ak.kick * 1.3, 14);
-    let mag = [0, 0, 0, 1]; // x, y, degrees, opacity
-    const reloading = ak.reloadStart !== null;
-    if (reloading) {
-      const p = clamp((now - ak.reloadStart) / AK_RELOAD_MS, 0, 1);
-      angle -= 0.34 * ease(0, 0.12, p) * (1 - ease(0.86, 1, p));
-      if (p < 0.36) {
-        const fall = clamp((p - 0.1) / 0.24, 0, 1);
-        mag = [fall * 10, fall * fall * 150, fall * 50, 1 - ease(0.6, 1, fall)];
-      } else {
-        const up = 1 - ease(0.38, 0.56, p);
-        mag = [up * 12, up * 70, up * 20, ease(0.36, 0.44, p)];
-      }
-      bolt = Math.max(bolt, 16 * ease(0.74, 0.82, p) * (1 - ease(0.84, 0.87, p)));
-    } else if (ak.rounds === 0 && !aiming) {
-      // Empty: it sways helplessly, with the magazine hanging loose.
-      const t = now / 1000;
-      angle += Math.sin(t * 4.2) * 0.15;
-      bob = Math.sin(t * 8.4) * 3;
-      mag = [2, 9 + Math.sin(t * 8.4) * 2, 7 + Math.sin(t * 8.4 + 1) * 6, 1];
-    }
-
-    const cos = Math.cos(angle);
-    const sin = Math.sin(angle);
-    // From a point in the rifle drawing to a point on the page.
-    const at = ({ x, y }) => {
-      const dx = (x - AK_PIVOT.x - ak.kick) * scale;
-      const dy = (y - AK_PIVOT.y) * scale;
-      return { x: pivot.x + face * (dx * cos - dy * sin), y: pivot.y + bob + dx * sin + dy * cos };
-    };
-    const muzzle = at(AK_MUZZLE);
-    ak.pose = { muzzle, ejector: at(AK_EJECTOR), face, scale };
-
-    this.akBody.style.transform =
-      `translate(${pivot.x}px, ${pivot.y + bob}px) scale(${face * scale}, ${scale}) rotate(${angle}rad) ` +
-      `translate(${-AK_PIVOT.x - ak.kick}px, ${-AK_PIVOT.y}px)`;
-    this.akMag.setAttribute("transform", `translate(${mag[0]} ${mag[1]}) rotate(${mag[2]} 134 46)`);
-    this.akMag.setAttribute("opacity", mag[3]);
-    this.akBolt.setAttribute("transform", `translate(${-bolt} 0)`);
-    this.akFlash.setAttribute("opacity", ak.flash > 0.05 ? Math.min(1, ak.flash * 1.6) : 0);
-    this.akFlash.setAttribute("transform", `translate(${AK_MUZZLE.x} ${AK_MUZZLE.y}) scale(${ak.flashSize})`);
-
-    this.akLaser.style.display = this.akReticle.style.display = ak.over ? "block" : "none";
-    if (ak.over) {
-      this.stretch(this.akLaser, muzzle, pointer);
-      this.akReticle.style.transform = `translate(${pointer.x}px, ${pointer.y}px) scale(${1 + ak.kick * 0.03})`;
-    }
-
-    const rattle = () => (Math.random() - 0.5) * 5 * ak.jitter;
-    this.treeRig.style.transform =
-      Math.abs(ak.shake) + Math.abs(ak.shakeSpeed) / 44 + ak.jitter > 0.02
-        ? `translate(${rattle()}px, ${rattle()}px) rotate(${ak.shake}deg)`
-        : "";
-  }
-
-  async start() {
-    try {
-      await this.gadget.subscribe(new Subscription(this));
-    } catch (err) {
-      // Fall back to a one-time read so the tree is still usable.
-      console.error(err);
-      try {
-        this.setState(await this.gadget.getState());
-      } catch (err2) {
-        console.error(err2);
-      }
-    }
-  }
-
-  setState(state) {
-    this.state = state || { tray: [], placed: [], pile: [] };
-    // Ornaments the box no longer holds are no longer in flight.
-    const tray = this.state.tray || [];
-    for (const id of [...this.inFlight]) {
-      if (!tray.some((o) => o.id === id)) this.inFlight.delete(id);
-    }
-    this.render();
-  }
-
   render() {
     const { tray = [], placed = [], pile = [] } = this.state;
 
-    // Moved on while still in the air (hung again, or shuffled away).
+    // A knocked-off ornament stops being `pending` once it is off the tree here
+    // too. One that moved on while still in the air (hung again, or shuffled
+    // away) stops falling.
+    const hung = new Set(placed.map((o) => o.id));
     const stored = new Set([...tray, ...pile].map((o) => o.id));
-    for (const [id, fall] of [...this.falls]) if (!fall.pending && !stored.has(id)) this.endFall(id);
+    for (const [id, fall] of [...this.falls]) {
+      if (fall.pending && !hung.has(id)) fall.pending = false;
+      if (!fall.pending && !stored.has(id)) this.endFall(id);
+    }
     this.renderPile();
 
     for (const el of [...this.overlay.querySelectorAll(".orn")]) el.remove();
     for (const p of placed) {
+      if (this.falls.has(p.id)) continue; // already on its way down
       const el = document.createElement("div");
       el.className = "orn";
       el.dataset.id = p.id;
@@ -2619,7 +3214,8 @@ class App {
     if (!tray.length) {
       const empty = document.createElement("div");
       empty.className = "chips-empty";
-      empty.textContent = "The box is empty — press Shuffle for a new set.";
+      empty.textContent =
+        this.connection === "online" ? "The box is empty — press Shuffle for a new set." : "Waiting for the shared tree…";
       this.chips.replaceChildren(empty);
     } else {
       this.chips.replaceChildren(
@@ -2628,6 +3224,7 @@ class App {
           b.type = "button";
           b.className = this.falls.has(o.id) ? "chip incoming" : "chip";
           b.dataset.id = o.id;
+          if (this.inFlight.has(o.id)) b.style.visibility = "hidden"; // on its way to the tree
           b.title = "Drag onto the tree";
           b.innerHTML = svgFor(o);
           b.addEventListener("pointerdown", (e) => this.beginDrag(e, o, true));
@@ -2636,17 +3233,14 @@ class App {
       );
     }
 
-    this.status.textContent = placed.length || pile.length
-      ? `${placed.length} on the tree · ${tray.length} in the box${pile.length ? ` · ${pile.length} on the pile` : ""}`
-      : "Drag ornaments onto the tree";
-
+    this.updateStatus();
     this.updateGunState();
   }
 
   beginDrag(e, item, fromTray) {
-    // With a gun out the pointer is the gun: the box is not a source of
+    // With a tool out the pointer is the tool: the box is not a source of
     // draggable pieces, and ornaments on the tree stay where they are.
-    if (this.gunMode || this.akMode) return;
+    if (this.tool !== "hand") return;
     // A drag that never received its pointerup (e.g. the pointer left the frame)
     // must not block every drag that follows.
     if (this.drag) this.endDrag();
@@ -2720,7 +3314,9 @@ class App {
       action = this.gadget.place(d.item.id, free.x, free.y);
     }
 
-    if (action && typeof action.catch === "function") action.catch((err) => console.error(err));
+    if (!action) return;
+    if (d.fromTray) this.sendOff(d.item.id, action);
+    action.catch((err) => console.error(err));
   }
 
   endDrag() {
@@ -2744,18 +3340,12 @@ class App {
   }
 }
 
-const client = {
-  async main(gadget) {
-    const app = new App(gadget);
-    app.mount();
-    await app.start();
-  },
-};
 
-return client;
-})();
+// ===== start =====
+const app = new App();
+app.mount();
+app.link = new Link(SERVER_URL, app);
 
-client.main(connect(Gadget));
 
 // Link back to the site. Added here because the game clears <body> on startup;
 // "btn" is the game's own button style.
