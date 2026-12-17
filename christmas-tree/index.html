@@ -1,0 +1,1783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Christmas Tree Designer</title>
+<style>
+  .home-link { display: inline-block; margin-bottom: 10px; text-decoration: none; }
+  @media print { .home-link { display: none; } }
+</style>
+</head>
+<body>
+<script type="module">
+// ===== platform stand-in =====
+// Stand-ins for the two things the hosted version got from its platform:
+// "cloudflare:workers" (DurableObject) and "capnweb" (RpcTarget). The tree is
+// saved in this browser's localStorage instead of in a Durable Object.
+const STORAGE_PREFIX = "christmas-tree:";
+
+if (!crypto.randomUUID) {
+  crypto.randomUUID = () =>
+    Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+class DurableObject {
+  constructor(ctx, env) {
+    this.ctx = ctx;
+    this.env = env;
+  }
+}
+
+class RpcTarget {}
+
+const storage = {
+  async get(key) {
+    try {
+      const raw = localStorage.getItem(STORAGE_PREFIX + key);
+      return raw === null ? undefined : JSON.parse(raw);
+    } catch {
+      return undefined; // unreadable save: start with a fresh tree
+    }
+  },
+  async put(key, value) {
+    try {
+      localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(value));
+    } catch (err) {
+      console.warn("Could not save the tree:", err);
+    }
+  },
+};
+
+// Calls the Gadget class directly, copying values on the way through as the
+// RPC layer did, so the client never shares objects with the "server".
+function connect(Gadget) {
+  const gadget = new Gadget({ storage }, {});
+
+  // Keep several open tabs in step with each other.
+  window.addEventListener("storage", (e) => {
+    if (e.key !== STORAGE_PREFIX + "state" || !e.newValue) return;
+    gadget.state = JSON.parse(e.newValue);
+    for (const cb of gadget.subscribers) cb.update(gadget.state);
+  });
+
+  const call = (name) => async (...args) => structuredClone(await gadget[name](...args));
+  return {
+    getState: call("getState"),
+    place: call("place"),
+    movePlaced: call("movePlaced"),
+    remove: call("remove"),
+    clearTree: call("clearTree"),
+    shuffle: call("shuffle"),
+    subscribe(target) {
+      const stub = {
+        dup: () => stub,
+        onRpcBroken() {},
+        update: async (state) => target.update(structuredClone(state)),
+      };
+      return gadget.subscribe(stub);
+    },
+  };
+}
+
+// ===== ornaments.js =====
+const svgFor = (() => {
+// Draws a single ornament as an inline SVG string, in a 24x24 box.
+// Ornament objects look like: { id, shape, main, accent, pattern, size, rot }
+
+function starPath(cx, cy, outer, inner, points = 5) {
+  let d = "";
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 ? inner : outer;
+    const a = (Math.PI / points) * i - Math.PI / 2;
+    const x = cx + Math.cos(a) * r;
+    const y = cy + Math.sin(a) * r;
+    d += (i ? "L" : "M") + x.toFixed(2) + "," + y.toFixed(2);
+  }
+  return d + "Z";
+}
+
+function snowflake(main) {
+  let s = "";
+  for (let i = 0; i < 6; i++) {
+    const a = (Math.PI / 3) * i;
+    const x2 = 12 + Math.cos(a) * 9.2;
+    const y2 = 12 + Math.sin(a) * 9.2;
+    s += `<line x1="12" y1="12" x2="${x2.toFixed(2)}" y2="${y2.toFixed(2)}"/>`;
+    for (const t of [0.48, 0.74]) {
+      const bx = 12 + Math.cos(a) * 9.2 * t;
+      const by = 12 + Math.sin(a) * 9.2 * t;
+      for (const off of [-0.95, 0.95]) {
+        const aa = a + off;
+        s += `<line x1="${bx.toFixed(2)}" y1="${by.toFixed(2)}" x2="${(bx + Math.cos(aa) * 2.8).toFixed(2)}" y2="${(
+          by +
+          Math.sin(aa) * 2.8
+        ).toFixed(2)}"/>`;
+      }
+    }
+  }
+  return `<g stroke="${main}" stroke-width="1.5" stroke-linecap="round" fill="none">${s}</g>`;
+}
+
+function body(o) {
+  const { shape, main, accent } = o;
+  const pattern = o.pattern || "plain";
+  const uid = "o" + String(o.id).replace(/[^a-zA-Z0-9]/g, "");
+
+  switch (shape) {
+    case "star":
+      return `<path d="${starPath(12, 12.4, 9.9, 4.4)}" fill="${main}" stroke="rgba(0,0,0,.16)" stroke-width=".7" stroke-linejoin="round"/>
+        <path d="${starPath(12, 12.4, 4.4, 2)}" fill="#ffffff" opacity=".28"/>`;
+
+    case "bell":
+      return `<path d="M12 3.2c-1 0-1.7.7-1.8 1.6-2.9.8-4.6 3.2-4.6 6.3 0 2.4-.6 4-1.6 5.1h16c-1-1.1-1.6-2.7-1.6-5.1 0-3.1-1.7-5.5-4.6-6.3 0-.9-.8-1.6-1.8-1.6Z" fill="${main}" stroke="rgba(0,0,0,.18)" stroke-width=".7"/>
+        <rect x="4" y="15.8" width="16" height="2.2" rx="1.1" fill="${accent}"/>
+        <circle cx="12" cy="19.6" r="1.7" fill="${accent}" stroke="rgba(0,0,0,.16)" stroke-width=".5"/>
+        <ellipse cx="9.1" cy="9.4" rx="1.3" ry="2.3" fill="#ffffff" opacity=".3" transform="rotate(-18 9.1 9.4)"/>`;
+
+    case "snowflake":
+      return snowflake(main);
+
+    case "heart":
+      return `<path d="M12 21.2C12 21.2 2.8 15.2 2.8 9 2.8 5.8 5.3 3.6 8 3.6c1.9 0 3.3 1.1 4 2.4.7-1.3 2.1-2.4 4-2.4 2.7 0 5.2 2.2 5.2 5.4 0 6.2-9.2 12.2-9.2 12.2Z" fill="${main}" stroke="rgba(0,0,0,.16)" stroke-width=".7"/>
+        <ellipse cx="7.9" cy="7.7" rx="1.9" ry="1.3" fill="#ffffff" opacity=".35" transform="rotate(-30 7.9 7.7)"/>`;
+
+    case "cane": {
+      const d = "M9.4 21.4V11a3.1 3.1 0 0 1 6.2 0";
+      return `<path d="${d}" fill="none" stroke="#fff8f0" stroke-width="4.3" stroke-linecap="round"/>
+        <path d="${d}" fill="none" stroke="${main}" stroke-width="4.3" stroke-linecap="round" stroke-dasharray="2.4 2.5"/>`;
+    }
+
+    case "gift":
+      return `<rect x="4" y="9.4" width="16" height="11.6" rx="1.6" fill="${main}"/>
+        <rect x="10.7" y="9.4" width="2.6" height="11.6" fill="${accent}" opacity=".92"/>
+        <rect x="4" y="9.4" width="16" height="3.2" rx="1.4" fill="${accent}" opacity=".5"/>
+        <path d="M12 9.3C10.1 9.3 6.7 8.6 6.7 6.4 6.7 4.8 8 4 9.3 4.6c1.4.6 2.3 2.7 2.7 4.7Z" fill="${accent}"/>
+        <path d="M12 9.3c1.9 0 5.3-.7 5.3-2.9C17.3 4.8 16 4 14.7 4.6c-1.4.6-2.3 2.7-2.7 4.7Z" fill="${accent}"/>`;
+
+    case "ball":
+    default: {
+      let deco = "";
+      if (pattern === "stripe") {
+        deco = `<g clip-path="url(#${uid})">
+          <rect x="1.5" y="9.2" width="21" height="2.6" fill="${accent}" opacity=".88"/>
+          <rect x="1.5" y="14.6" width="21" height="2.6" fill="${accent}" opacity=".88"/>
+        </g>`;
+      } else if (pattern === "dots") {
+        deco = `<g clip-path="url(#${uid})" fill="${accent}" opacity=".88">
+          <circle cx="8.3" cy="9.7" r="1.5"/><circle cx="15.7" cy="9.7" r="1.5"/>
+          <circle cx="12" cy="14.2" r="1.5"/><circle cx="7.9" cy="17.5" r="1.2"/>
+          <circle cx="16.1" cy="17.5" r="1.2"/>
+        </g>`;
+      }
+      return `<defs><clipPath id="${uid}"><circle cx="12" cy="13" r="9.3"/></clipPath></defs>
+        <circle cx="12" cy="13" r="9.3" fill="${main}"/>
+        ${deco}
+        <circle cx="12" cy="13" r="9.3" fill="none" stroke="rgba(0,0,0,.22)" stroke-width=".9"/>
+        <ellipse cx="8.5" cy="9.3" rx="2.5" ry="1.8" fill="#ffffff" opacity=".4" transform="rotate(-25 8.5 9.3)"/>
+        <rect x="10.7" y="2.2" width="2.6" height="2.4" rx=".9" fill="#e9c46a"/>
+        <rect x="10.1" y="1.2" width="3.8" height="1.2" rx=".6" fill="#c9a227"/>`;
+    }
+  }
+}
+
+function svgFor(o) {
+  return `<svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true" focusable="false">${body(o)}</svg>`;
+}
+
+return svgFor;
+})();
+
+// ===== sounds.js =====
+const GunSounds = (() => {
+// Gun noises.
+//
+// A gadget runs in a sandboxed iframe, where the Web Audio API is not always
+// allowed to start (no `allow="autoplay"` on the frame, an opaque origin, or an
+// AudioContext that stays "suspended" however often it is resumed). So there
+// are two engines, and every sound picks whichever one can actually play:
+//
+//   1. Web Audio (preferred): oscillators plus a short white-noise buffer, so
+//      shots can be detuned slightly at random.
+//   2. Media elements: the same sounds rendered once into short mono WAV data
+//      URIs and played with <audio>. No files, no network.
+//
+// unlock() must be called from a real user gesture: it builds the audio graph,
+// tries to resume it, and (when Web Audio is not running) primes the media
+// elements with a muted play/pause, which is what iOS needs before it will play
+// anything later on.
+
+const SAMPLE_RATE = 22050;
+
+// --- Rendering the WAV fallback ---------------------------------------------
+// A tiny, deterministic random source, so a given seed always gives the same
+// clip and the shots differ only as much as we ask them to.
+
+function rngFrom(seed) {
+  let s = (seed >>> 0) || 1;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function normalise(samples, peak) {
+  let max = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.abs(samples[i]);
+    if (v > max) max = v;
+  }
+  if (max > 0) {
+    const k = peak / max;
+    for (let i = 0; i < samples.length; i++) samples[i] *= k;
+  }
+  return samples;
+}
+
+// One shot: the crack (band-passed noise), the body (a fast downward sweep) and
+// a quieter tail 45 ms later, standing in for the room.
+function renderShot(seed) {
+  const rng = rngFrom(seed);
+  const n = Math.floor(SAMPLE_RATE * 0.24);
+  const out = new Float32Array(n);
+  const pitch = 0.9 + rng() * 0.2;
+
+  let lp = 0;
+  let lp2 = 0;
+  const cut = 0.34 + rng() * 0.12;
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE;
+    const w = rng() * 2 - 1;
+    lp += (w - lp) * cut;
+    lp2 += (lp - lp2) * cut;
+    out[i] += (lp - lp2 * 0.7) * Math.exp(-t * 40) * 2.4;
+  }
+
+  let phase = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE;
+    const f = 60 + 210 * pitch * Math.exp(-t * 20);
+    phase += (2 * Math.PI * f) / SAMPLE_RATE;
+    out[i] += Math.sin(phase) * Math.exp(-t * 22) * 0.6;
+  }
+
+  let tl = 0;
+  let tl2 = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE - 0.045;
+    if (t < 0) continue;
+    const w = rng() * 2 - 1;
+    tl += (w - tl) * 0.18;
+    tl2 += (tl - tl2) * 0.18;
+    out[i] += (tl - tl2 * 0.6) * Math.exp(-t * 18) * 0.55;
+  }
+
+  return normalise(out, 0.9);
+}
+
+// One mechanical tick: a noise click with a thin tone under it.
+function renderTick(seed, seconds, freq, decay) {
+  const rng = rngFrom(seed);
+  const n = Math.floor(SAMPLE_RATE * seconds);
+  const out = new Float32Array(n);
+  let lp = 0;
+  let phase = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE;
+    const w = rng() * 2 - 1;
+    lp += (w - lp) * 0.55;
+    out[i] += (w - lp) * Math.exp(-t * decay) * 1.4;
+    const f = freq * Math.exp(-t * 18);
+    phase += (2 * Math.PI * f) / SAMPLE_RATE;
+    out[i] += Math.sin(phase) * Math.exp(-t * decay * 0.6) * 0.45;
+  }
+  return normalise(out, 0.8);
+}
+
+function mixInto(target, source, offsetSeconds, gain) {
+  const start = Math.floor(offsetSeconds * SAMPLE_RATE);
+  for (let i = 0; i < source.length; i++) {
+    const j = start + i;
+    if (j >= target.length) break;
+    target[j] += source[i] * gain;
+  }
+  return target;
+}
+
+// Trigger pulled with nothing loaded: hammer, then the empty chamber.
+function renderDryClick() {
+  const out = new Float32Array(Math.floor(SAMPLE_RATE * 0.13));
+  mixInto(out, renderTick(5, 0.05, 2400, 200), 0, 1);
+  mixInto(out, renderTick(6, 0.06, 1500, 160), 0.055, 0.65);
+  return normalise(out, 0.85);
+}
+
+// Shuffle in gun mode: magazine out, magazine in, bolt home.
+function renderReload() {
+  const out = new Float32Array(Math.floor(SAMPLE_RATE * 0.32));
+  mixInto(out, renderTick(11, 0.06, 1100, 150), 0, 0.9);
+  mixInto(out, renderTick(12, 0.07, 800, 130), 0.11, 1);
+  mixInto(out, renderTick(13, 0.05, 1700, 180), 0.24, 0.7);
+  return normalise(out, 0.9);
+}
+
+// The magazine ran dry: a hollow, low thunk.
+function renderEmpty() {
+  const rng = rngFrom(9);
+  const n = Math.floor(SAMPLE_RATE * 0.26);
+  const out = new Float32Array(n);
+  let phase = 0;
+  let lp = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / SAMPLE_RATE;
+    const f = 70 + 130 * Math.exp(-t * 16);
+    phase += (2 * Math.PI * f) / SAMPLE_RATE;
+    out[i] += Math.sin(phase) * Math.exp(-t * 16) * 0.7;
+    const w = rng() * 2 - 1;
+    lp += (w - lp) * 0.25;
+    out[i] += (w - lp) * Math.exp(-t * 60) * 0.5;
+  }
+  return normalise(out, 0.8);
+}
+
+// 16-bit mono PCM in a WAV container, as a data URI <audio> can load.
+function wavDataUri(samples) {
+  const n = samples.length;
+  const buffer = new ArrayBuffer(44 + n * 2);
+  const view = new DataView(buffer);
+  const text = (offset, str) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  text(0, "RIFF");
+  view.setUint32(4, 36 + n * 2, true);
+  text(8, "WAVE");
+  text(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, SAMPLE_RATE, true);
+  view.setUint32(28, SAMPLE_RATE * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  text(36, "data");
+  view.setUint32(40, n * 2, true);
+  let offset = 44;
+  for (let i = 0; i < n; i++) {
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+    offset += 2;
+  }
+
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return "data:audio/wav;base64," + btoa(binary);
+}
+
+// A couple of media elements per clip, so rapid fire can overlap.
+class Clip {
+  constructor(url, voices = 2) {
+    this.url = url;
+    this.voices = voices;
+    this.els = [];
+    this.next = 0;
+    this.primed = false;
+  }
+
+  elements() {
+    if (!this.els.length) {
+      for (let i = 0; i < this.voices; i++) {
+        const el = new Audio();
+        el.preload = "auto";
+        el.src = this.url;
+        this.els.push(el);
+      }
+    }
+    return this.els;
+  }
+
+  // A muted play/pause inside the first gesture: iOS only lets an element play
+  // later on if it was started once from a user gesture.
+  prime() {
+    if (this.primed) return;
+    this.primed = true;
+    for (const el of this.elements()) {
+      try {
+        el.muted = true;
+        const p = el.play();
+        if (p && p.then) {
+          p.then(() => {
+            if (!el.live) {
+              el.pause();
+              el.currentTime = 0;
+            }
+            el.muted = false;
+          }).catch(() => {
+            el.muted = false;
+          });
+        } else {
+          el.pause();
+          el.currentTime = 0;
+          el.muted = false;
+        }
+      } catch {
+        el.muted = false;
+      }
+    }
+  }
+
+  play(volume, onOk, onFail) {
+    const els = this.elements();
+    const el = els[this.next++ % els.length];
+    el.live = true;
+    el.muted = false;
+    el.volume = Math.max(0, Math.min(1, volume));
+    try {
+      el.currentTime = 0;
+    } catch {
+      // Some browsers refuse while the clip is still loading; play() starts it
+      // from the beginning anyway.
+    }
+    let p;
+    try {
+      p = el.play();
+    } catch {
+      if (onFail) onFail();
+      return;
+    }
+    if (p && p.then) {
+      p.then(() => { if (onOk) onOk(); }, () => { if (onFail) onFail(); });
+    } else if (onOk) {
+      onOk();
+    }
+  }
+}
+
+class GunSounds {
+  constructor() {
+    this.ctx = null;
+    this.master = null;
+    this.noise = null;
+    this.muted = false;
+    this.volume = 0.5;
+    // Set when the browser refuses to play: audio is blocked in this frame.
+    this.blocked = false;
+    this.clips = null;
+  }
+
+  // Safe to call as often as you like; call it from a pointerdown or a click.
+  unlock() {
+    if (!this.ctx) {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (Ctx) {
+        try {
+          this.ctx = new Ctx();
+          const ctx = this.ctx;
+          this.master = ctx.createGain();
+          this.master.gain.value = this.muted ? 0 : this.volume;
+          // A burst of shots overlaps, so keep the peaks tame with a compressor.
+          const comp = ctx.createDynamicsCompressor();
+          comp.threshold.value = -12;
+          comp.knee.value = 6;
+          comp.ratio.value = 6;
+          comp.attack.value = 0.003;
+          comp.release.value = 0.15;
+          this.master.connect(comp);
+          comp.connect(ctx.destination);
+          this.noise = makeNoiseBuffer(ctx);
+        } catch {
+          this.ctx = null;
+          this.master = null;
+        }
+      }
+    }
+
+    if (this.ctx && this.ctx.state !== "running") {
+      try {
+        this.ctx.resume().catch(() => {});
+      } catch {
+        // Ignore: the media engine covers it.
+      }
+    }
+
+    // Only worth preparing the media engine when Web Audio is not running.
+    if (!this.webAudioReady()) this.primeMedia();
+    return this.ctx;
+  }
+
+  setMuted(muted) {
+    this.muted = !!muted;
+    if (this.master && this.ctx) {
+      const t = this.ctx.currentTime;
+      this.master.gain.cancelScheduledValues(t);
+      this.master.gain.setTargetAtTime(this.muted ? 0 : this.volume, t, 0.02);
+    }
+    return this.muted;
+  }
+
+  webAudioReady() {
+    return !this.muted && !!this.ctx && this.ctx.state === "running";
+  }
+
+  // --- The noises -------------------------------------------------------
+
+  // One shot: crack, thump, tail.
+  shot() {
+    if (this.muted) return;
+    if (this.webAudioReady()) {
+      const ctx = this.ctx;
+      const t = ctx.currentTime + 0.001;
+      const pitch = 0.9 + Math.random() * 0.2;
+      this.noiseHit(t, { dur: 0.11, freq: 1500 * pitch, q: 0.9, gain: 0.32, decay: 0.09 });
+      this.sweep(t, { type: "sine", from: 260 * pitch, to: 62, dur: 0.14, gain: 0.3 });
+      this.noiseHit(t + 0.045, { dur: 0.16, freq: 900 * pitch, q: 0.6, gain: 0.08, decay: 0.13 });
+      return;
+    }
+    const variants = this.mediaClips().shot;
+    this.playClip(variants[Math.floor(Math.random() * variants.length)], 0.5);
+  }
+
+  // The trigger pulled with nothing loaded: hammer, then the empty chamber.
+  dryClick() {
+    if (this.muted) return;
+    if (this.webAudioReady()) {
+      const t = this.ctx.currentTime + 0.001;
+      this.tick(t, { freq: 2400, gain: 0.16, dur: 0.03 });
+      this.tick(t + 0.055, { freq: 1500, gain: 0.1, dur: 0.035 });
+      return;
+    }
+    this.playClip(this.mediaClips().dryClick, 0.45);
+  }
+
+  // Shuffle pressed in gun mode: magazine out, magazine in, bolt home.
+  reload() {
+    if (this.muted) return;
+    if (this.webAudioReady()) {
+      const t = this.ctx.currentTime + 0.001;
+      this.tick(t, { freq: 1100, gain: 0.14, dur: 0.05 });
+      this.tick(t + 0.11, { freq: 800, gain: 0.16, dur: 0.06 });
+      this.tick(t + 0.24, { freq: 1700, gain: 0.12, dur: 0.04 });
+      return;
+    }
+    this.playClip(this.mediaClips().reload, 0.45);
+  }
+
+  // The magazine ran dry: a hollow, low thunk, landing just after the last shot.
+  empty() {
+    if (this.muted) return;
+    if (this.webAudioReady()) {
+      const t = this.ctx.currentTime + 0.22;
+      this.sweep(t, { type: "triangle", from: 190, to: 70, dur: 0.16, gain: 0.18 });
+      this.noiseHit(t, { dur: 0.06, freq: 500, q: 1.2, gain: 0.07, decay: 0.06 });
+      return;
+    }
+    this.playClip(this.mediaClips().empty, 0.4);
+  }
+
+  // --- The media engine -------------------------------------------------
+
+  mediaClips() {
+    if (!this.clips) {
+      this.clips = {
+        shot: [renderShot(11), renderShot(29), renderShot(47)].map(
+          (samples) => new Clip(wavDataUri(samples), 2)
+        ),
+        dryClick: new Clip(wavDataUri(renderDryClick()), 2),
+        reload: new Clip(wavDataUri(renderReload()), 1),
+        empty: new Clip(wavDataUri(renderEmpty()), 2),
+      };
+    }
+    return this.clips;
+  }
+
+  primeMedia() {
+    const clips = this.mediaClips();
+    for (const clip of [clips.dryClick, clips.reload, clips.empty, ...clips.shot]) {
+      clip.prime();
+    }
+  }
+
+  // `blocked` drives the "No sound" label in the UI: it is set when the browser
+  // refuses a play, and cleared as soon as one is accepted.
+  playClip(clip, volume) {
+    clip.play(
+      volume,
+      () => { this.blocked = false; },
+      () => {
+        if (!this.blocked) {
+          console.warn("Gun sounds: the browser refused to play audio in this view.");
+        }
+        this.blocked = true;
+      }
+    );
+  }
+
+  // --- Web Audio building blocks ----------------------------------------
+
+  // A burst of filtered noise: the crack of the muzzle, the grit of metal.
+  noiseHit(t, { dur, freq, q, gain, decay }) {
+    const ctx = this.ctx;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise;
+    // A random start point, so no two bursts are the same noise.
+    const offset = Math.random() * Math.max(0, this.noise.duration - dur - 0.05);
+
+    const band = ctx.createBiquadFilter();
+    band.type = "bandpass";
+    band.frequency.value = freq;
+    band.Q.value = q;
+
+    const low = ctx.createBiquadFilter();
+    low.type = "highpass";
+    low.frequency.value = 400;
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.exponentialRampToValueAtTime(gain, t + 0.004);
+    env.gain.exponentialRampToValueAtTime(0.0001, t + decay);
+
+    src.connect(band).connect(low).connect(env).connect(this.master);
+    src.start(t, offset);
+    src.stop(t + decay + 0.02);
+  }
+
+  // A short tone that slides from one pitch to another.
+  sweep(t, { type = "sine", from, to, dur, gain }) {
+    const ctx = this.ctx;
+    const osc = ctx.createOscillator();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(from, 20), t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(to, 20), t + dur);
+
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.0001, t);
+    env.gain.exponentialRampToValueAtTime(gain, t + 0.006);
+    env.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+
+    osc.connect(env).connect(this.master);
+    osc.start(t);
+    osc.stop(t + dur + 0.02);
+  }
+
+  // One mechanical tick: noise plus a thin square blip under it.
+  tick(t, { freq, gain, dur }) {
+    this.noiseHit(t, { dur, freq, q: 6, gain, decay: dur });
+    this.sweep(t, { type: "square", from: freq * 0.5, to: freq * 0.32, dur: dur * 1.2, gain: gain * 0.35 });
+  }
+}
+
+function makeNoiseBuffer(ctx, seconds = 0.5) {
+  const length = Math.max(1, Math.ceil(ctx.sampleRate * seconds));
+  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < length; i++) data[i] = Math.random() * 2 - 1;
+  return buffer;
+}
+
+return GunSounds;
+})();
+
+// ===== server.js =====
+const Gadget = (() => {
+// Ornament shape names here must match the drawing code in ornaments.js (client).
+const SHAPES = ["ball", "ball", "ball", "star", "bell", "snowflake", "heart", "cane", "gift"];
+
+const PALETTE = [
+  ["#e63946", "#ffffff"],
+  ["#ffd166", "#b45309"],
+  ["#4cc9f0", "#ffffff"],
+  ["#06d6a0", "#0b3d2e"],
+  ["#b892ff", "#f5edff"],
+  ["#ff8fab", "#fff0f4"],
+  ["#f4a261", "#fff3e0"],
+  ["#e9f5ff", "#8ecae6"],
+  ["#c1121f", "#ffd166"],
+  ["#2a9d8f", "#f4f1de"],
+  ["#ffb703", "#6b3e00"],
+];
+
+const PATTERNS = ["plain", "plain", "stripe", "dots"];
+
+const pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
+const clamp01 = (n) => (Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : 0.5);
+
+function makeOrnament() {
+  const [main, accent] = pick(PALETTE);
+  const shape = pick(SHAPES);
+  return {
+    id: crypto.randomUUID(),
+    shape,
+    main,
+    accent,
+    pattern: shape === "ball" ? pick(PATTERNS) : "plain",
+    size: Math.round((0.78 + Math.random() * 0.44) * 100) / 100,
+    rot: Math.round((Math.random() - 0.5) * 32),
+  };
+}
+
+function makeTray(count = 18) {
+  return Array.from({ length: count }, makeOrnament);
+}
+
+function initialState() {
+  return { tray: makeTray(), placed: [] };
+}
+
+class Gadget extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.subscribers = new Set();
+    this.loading = null;
+  }
+
+  async #state() {
+    if (this.state) return this.state;
+    if (!this.loading) {
+      this.loading = (async () => {
+        let s = await this.ctx.storage.get("state");
+        if (!s || !Array.isArray(s.tray) || !Array.isArray(s.placed)) {
+          s = initialState();
+          await this.ctx.storage.put("state", s);
+        }
+        this.state = s;
+        return s;
+      })();
+    }
+    return this.loading;
+  }
+
+  async #save() {
+    await this.ctx.storage.put("state", this.state);
+    this.#broadcast();
+  }
+
+  #broadcast() {
+    for (const cb of [...this.subscribers]) {
+      try {
+        const p = cb.update(this.state);
+        if (p && typeof p.catch === "function") {
+          p.catch(() => this.subscribers.delete(cb));
+        }
+      } catch {
+        this.subscribers.delete(cb);
+      }
+    }
+  }
+
+  async getState() {
+    return await this.#state();
+  }
+
+  async subscribe(callback) {
+    const cb = callback.dup();
+    this.subscribers.add(cb);
+    try {
+      cb.onRpcBroken(() => this.subscribers.delete(cb));
+    } catch {
+      // Older stub implementations may not support disconnect callbacks.
+    }
+    const s = await this.#state();
+    try {
+      await cb.update(s);
+    } catch {
+      this.subscribers.delete(cb);
+    }
+  }
+
+  // Move an ornament from the box onto the tree.
+  async place(id, x, y) {
+    const s = await this.#state();
+    const i = s.tray.findIndex((o) => o.id === id);
+    if (i < 0) return s;
+    const [o] = s.tray.splice(i, 1);
+    s.placed.push({ ...o, x: clamp01(x), y: clamp01(y) });
+    await this.#save();
+    return s;
+  }
+
+  // Reposition an ornament that is already on the tree.
+  async movePlaced(id, x, y) {
+    const s = await this.#state();
+    const p = s.placed.find((o) => o.id === id);
+    if (!p) return s;
+    p.x = clamp01(x);
+    p.y = clamp01(y);
+    await this.#save();
+    return s;
+  }
+
+  // Take an ornament off the tree and return it to the box.
+  async remove(id) {
+    const s = await this.#state();
+    const i = s.placed.findIndex((o) => o.id === id);
+    if (i < 0) return s;
+    const [p] = s.placed.splice(i, 1);
+    const { x, y, ...ornament } = p;
+    s.tray.push(ornament);
+    await this.#save();
+    return s;
+  }
+
+  async clearTree() {
+    const s = await this.#state();
+    for (const p of s.placed) {
+      const { x, y, ...ornament } = p;
+      s.tray.push(ornament);
+    }
+    s.placed = [];
+    await this.#save();
+    return s;
+  }
+
+  // Fresh set of ornaments in the box. The tree is left untouched.
+  async shuffle() {
+    const s = await this.#state();
+    s.tray = makeTray();
+    await this.#save();
+    return s;
+  }
+}
+
+return Gadget;
+})();
+
+// ===== client.js =====
+const client = (() => {
+// The tree is drawn in a 0..100 coordinate box. These three triangles are the
+// three tiers of the tree; an ornament may only be dropped where one of them is.
+const TRIANGLES = [
+  [[50, 10], [64, 36], [36, 36]],
+  [[50, 28], [71, 62], [29, 62]],
+  [[50, 52], [78, 92], [22, 92]],
+];
+
+// Ornament width as a percentage of the stage width, before its own size factor.
+const BASE_WIDTH = 8.6;
+
+// How far outside the tree (in 0..100 units) a drop still counts as "on the tree".
+const SNAP_MARGIN = 14;
+
+// Milliseconds between shots while the trigger is held in gun mode.
+const FIRE_INTERVAL = 145;
+
+// Restart a one-shot CSS animation, so rapid fire re-triggers it every shot.
+// The extra names are other one-shot classes to clear, so that two of them can
+// never be on the element at once.
+function pulse(el, cls, ...others) {
+  for (const name of [cls, ...others]) el.classList.remove(name);
+  void el.offsetWidth;
+  el.classList.add(cls);
+}
+
+function pointInTriangle(px, py, [[ax, ay], [bx, by], [cx, cy]]) {
+  const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+  const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+  const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+  const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+  const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+  return !(hasNeg && hasPos);
+}
+
+function closestOnSegment(px, py, ax, ay, bx, by) {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+  t = Math.max(0, Math.min(1, t));
+  return [ax + t * dx, ay + t * dy];
+}
+
+// Where a drop at (fx, fy) — both 0..1 of the stage — should actually hang.
+// Drops inside the tree are used as-is; drops that just miss an edge snap onto
+// the nearest branch instead of being thrown away. Returns null when the drop
+// is too far from the tree to mean anything.
+function snapToTree(fx, fy) {
+  const x = fx * 100;
+  const y = fy * 100;
+
+  let best = null;
+  let bestDist = Infinity;
+  let bestTri = null;
+
+  for (const t of TRIANGLES) {
+    if (pointInTriangle(x, y, t)) return { x: fx, y: fy };
+    for (let i = 0; i < 3; i++) {
+      const [ax, ay] = t[i];
+      const [bx, by] = t[(i + 1) % 3];
+      const [qx, qy] = closestOnSegment(x, y, ax, ay, bx, by);
+      const dist = Math.hypot(qx - x, qy - y);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = [qx, qy];
+        bestTri = t;
+      }
+    }
+  }
+
+  if (!best || bestDist > SNAP_MARGIN) return null;
+
+  // Nudge slightly inwards so the ornament sits on the branch, not on its edge.
+  const cx = (bestTri[0][0] + bestTri[1][0] + bestTri[2][0]) / 3;
+  const cy = (bestTri[0][1] + bestTri[1][1] + bestTri[2][1]) / 3;
+  const nx = best[0] + (cx - best[0]) * 0.18;
+  const ny = best[1] + (cy - best[1]) * 0.18;
+  return { x: Math.min(1, Math.max(0, nx / 100)), y: Math.min(1, Math.max(0, ny / 100)) };
+}
+
+function starPath(cx, cy, outer, inner, points = 5) {
+  let d = "";
+  for (let i = 0; i < points * 2; i++) {
+    const r = i % 2 ? inner : outer;
+    const a = (Math.PI / points) * i - Math.PI / 2;
+    d += (i ? "L" : "M") + (cx + Math.cos(a) * r).toFixed(2) + "," + (cy + Math.sin(a) * r).toFixed(2);
+  }
+  return d + "Z";
+}
+
+function treeSvg() {
+  return `<svg class="tree" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="tierGrad" x1="0" y1="0" x2="0.35" y2="1">
+        <stop offset="0" stop-color="#41915c"/>
+        <stop offset="0.55" stop-color="#256b3c"/>
+        <stop offset="1" stop-color="#12432a"/>
+      </linearGradient>
+      <radialGradient id="starGlow" cx="0.5" cy="0.5" r="0.5">
+        <stop offset="0" stop-color="#ffe08a" stop-opacity="0.7"/>
+        <stop offset="1" stop-color="#ffe08a" stop-opacity="0"/>
+      </radialGradient>
+    </defs>
+    <rect x="45.4" y="88" width="9.2" height="11" rx="1.4" fill="#5a3a24"/>
+    <polygon points="50,10 64,36 36,36" fill="url(#tierGrad)"/>
+    <polygon points="50,28 71,62 29,62" fill="url(#tierGrad)"/>
+    <polygon points="50,52 78,92 22,92" fill="url(#tierGrad)"/>
+    <ellipse cx="50" cy="8" rx="15" ry="13" fill="url(#starGlow)"/>
+    <path d="${starPath(50, 7.6, 6.4, 2.7)}" fill="#ffd166" stroke="#eda01b" stroke-width=".7" stroke-linejoin="round"/>
+  </svg>`;
+}
+
+// The gun cursor, drawn pointing straight up. Its muzzle is at (32, 4.5) of the
+// 64x64 box, which is the point that sits on the pointer.
+function gunSvg() {
+  return `<svg viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="gunMetal" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="#6b7789"/>
+        <stop offset="0.5" stop-color="#43505f"/>
+        <stop offset="1" stop-color="#2b3542"/>
+      </linearGradient>
+    </defs>
+    <path d="M30 40h16l6 20a3 3 0 0 1-3 3.6H36a3 3 0 0 1-3-2.6Z" fill="#2f3946"/>
+    <path d="M34 44h12l4 14H36Z" fill="#3d4a5a" opacity=".75"/>
+    <path d="M28 44c-6 2-7 9-1 11" fill="none" stroke="#43505f" stroke-width="3.2" stroke-linecap="round"/>
+    <rect x="20" y="30" width="26" height="14" rx="5" fill="url(#gunMetal)"/>
+    <rect x="25" y="8" width="14" height="26" rx="4" fill="url(#gunMetal)"/>
+    <rect x="26.5" y="4.5" width="11" height="5" rx="2.2" fill="#8f9db0"/>
+    <rect x="27.5" y="13" width="4" height="14" rx="2" fill="#ffffff" opacity=".16"/>
+    <rect x="22.5" y="33" width="8" height="3" rx="1.5" fill="#b91c1c"/>
+    <circle cx="40" cy="37" r="2.8" fill="#ffd166"/>
+  </svg>`;
+}
+
+// A little speaker for the sound toggle: waves when on, a cross when off.
+function soundSvg(on) {
+  return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none"
+      stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 9.5h3.2L12 5.5v13L7.2 14.5H4z"/>
+    ${on
+      ? `<path d="M16 8.6a5 5 0 0 1 0 6.8"/><path d="M18.7 6a8.6 8.6 0 0 1 0 12"/>`
+      : `<path d="M16.5 9.6l4 4.8"/><path d="M20.5 9.6l-4 4.8"/>`}
+  </svg>`;
+}
+
+// Self-contained colours, so the gadget never depends on theme variables existing.
+const STYLE = `
+  * { box-sizing: border-box; }
+  body {
+    --fg: #1f2937;
+    --panel: #ffffff;
+    --chip-bg: #f4f7fb;
+    --line: #e2e8f0;
+    --subtle: #64748b;
+    --brand: #b91c1c;
+    --brand-fg: #ffffff;
+    margin: 0;
+    padding: 10px;
+    font-family: inherit;
+    color: var(--fg);
+    -webkit-tap-highlight-color: transparent;
+  }
+  body[data-theme="dark"] {
+    --fg: #e9eef6;
+    --panel: #151d28;
+    --chip-bg: #1c2632;
+    --line: #2b3746;
+    --subtle: #94a3b8;
+    --brand: #d64545;
+    --brand-fg: #ffffff;
+  }
+
+  .app { display: flex; flex-direction: column; gap: 10px; max-width: 560px; margin: 0 auto; }
+
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .status { font-size: 12.5px; color: var(--subtle); }
+  .actions { display: flex; gap: 6px; }
+
+  .btn {
+    font: inherit;
+    font-size: 13px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--fg);
+    cursor: pointer;
+    transition: filter 0.12s ease, border-color 0.12s ease;
+  }
+  .btn:hover { border-color: var(--brand); }
+  .btn.primary {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: var(--brand-fg);
+    font-weight: 600;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
+  }
+  .btn.primary:hover { filter: brightness(1.08); }
+
+  .mode-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .gun-btn { display: inline-flex; align-items: center; }
+  .gun-btn .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    margin-left: 7px;
+    background: currentColor;
+    opacity: 0.22;
+    transition: opacity 0.15s ease;
+  }
+  .gun-btn.on {
+    background: var(--brand);
+    border-color: var(--brand);
+    color: var(--brand-fg);
+    font-weight: 600;
+  }
+  .gun-btn.on .dot { opacity: 1; }
+  .gun-hint { font-size: 12.5px; color: var(--subtle); }
+  .gun-hint.warn { color: var(--brand); font-weight: 600; }
+  .sound-btn { display: inline-flex; align-items: center; gap: 6px; }
+  .sound-btn[hidden] { display: none; }
+  .sound-btn svg { display: block; width: 14px; height: 14px; }
+  .sound-btn.off { color: var(--subtle); }
+
+  .btn.reload { animation: reloadPulse 1.15s ease-in-out infinite; }
+  @keyframes reloadPulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(185, 28, 28, 0.5); }
+    55% { box-shadow: 0 0 0 8px rgba(185, 28, 28, 0); }
+  }
+
+  .stage-wrap { display: flex; justify-content: center; }
+  .stage {
+    position: relative;
+    width: 100%;
+    max-width: 360px;
+    aspect-ratio: 5 / 6;
+    border-radius: 18px;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    border: 1px solid var(--line);
+    background:
+      radial-gradient(circle at 50% 10%, rgba(122, 182, 255, 0.18), transparent 58%),
+      linear-gradient(#0d1d30, #060f1a 72%);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 8px 22px rgba(0, 0, 0, 0.16);
+    transition: box-shadow 0.15s ease;
+  }
+  .stage::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background-image:
+      radial-gradient(1.5px 1.5px at 12% 16%, rgba(255,255,255,.75), transparent 60%),
+      radial-gradient(1.2px 1.2px at 82% 11%, rgba(255,255,255,.6), transparent 60%),
+      radial-gradient(1.6px 1.6px at 66% 28%, rgba(255,255,255,.42), transparent 60%),
+      radial-gradient(1.1px 1.1px at 27% 42%, rgba(255,255,255,.5), transparent 60%),
+      radial-gradient(1.4px 1.4px at 90% 58%, rgba(255,255,255,.45), transparent 60%),
+      radial-gradient(1.2px 1.2px at 7% 70%, rgba(255,255,255,.5), transparent 60%),
+      radial-gradient(1.5px 1.5px at 47% 90%, rgba(255,255,255,.32), transparent 60%),
+      radial-gradient(1.2px 1.2px at 77% 88%, rgba(255,255,255,.4), transparent 60%);
+  }
+  .stage.droppable { box-shadow: inset 0 0 0 2px rgba(255, 214, 102, 0.85), 0 8px 22px rgba(0, 0, 0, 0.16); }
+
+  .tree { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .overlay { position: absolute; inset: 0; }
+
+  .orn {
+    position: absolute;
+    aspect-ratio: 1;
+    cursor: grab;
+    touch-action: none;
+    filter: drop-shadow(0 2px 3px rgba(0, 0, 0, 0.45));
+    transition: filter 0.15s ease;
+  }
+  .orn:hover { filter: drop-shadow(0 0 6px rgba(255, 228, 150, 0.8)); }
+  .orn svg { display: block; width: 100%; height: 100%; }
+
+  .empty-hint {
+    position: absolute;
+    left: 50%;
+    top: 62%;
+    transform: translate(-50%, -50%);
+    width: 80%;
+    text-align: center;
+    font-size: 13px;
+    line-height: 1.4;
+    color: rgba(255, 255, 255, 0.5);
+    pointer-events: none;
+  }
+
+  .ghost {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 46px;
+    height: 46px;
+    z-index: 9999;
+    pointer-events: none;
+    transform: translate(-50%, -50%) scale(1.08);
+    filter: drop-shadow(0 8px 12px rgba(0, 0, 0, 0.45));
+  }
+  .ghost svg { display: block; width: 100%; height: 100%; }
+
+  /* --- Gun mode ------------------------------------------------------- */
+  body.gun-mode .stage,
+  body.gun-mode .stage .orn { cursor: none; }
+  body.gun-mode .chip { cursor: default; }
+  body.gun-mode .chip:hover { transform: none; border-color: var(--line); }
+
+  /* The muzzle sits at the pointer: the box is shifted so its muzzle point
+     (37px, 5px) lands on the cursor. */
+  .gun-holder {
+    position: fixed;
+    left: 0;
+    top: 0;
+    width: 74px;
+    height: 74px;
+    margin-left: -37px;
+    margin-top: -5px;
+    z-index: 9998;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.12s ease;
+    will-change: transform;
+  }
+  .gun-holder.visible { opacity: 1; }
+
+  .gun-sway { width: 100%; height: 100%; transform-origin: 50% 88%; }
+  .gun-sway.empty { animation: gunSway 1.5s ease-in-out infinite; }
+
+  .gun {
+    width: 100%;
+    height: 100%;
+    transform-origin: 50% 86%;
+    filter: drop-shadow(0 6px 10px rgba(0, 0, 0, 0.45));
+  }
+  .gun svg { display: block; width: 100%; height: 100%; }
+  .gun.recoil { animation: gunRecoil 180ms ease-out; }
+  .gun.click { animation: gunClick 260ms ease-in-out; }
+
+  .flash {
+    position: absolute;
+    left: 37px;
+    top: 5px;
+    width: 34px;
+    height: 34px;
+    margin: -17px 0 0 -17px;
+    border-radius: 50%;
+    opacity: 0;
+    background: radial-gradient(circle, #ffffff 0%, #ffe08a 32%, rgba(255, 176, 60, 0.55) 58%, rgba(255, 176, 60, 0) 72%);
+  }
+  .flash.on { animation: flashPop 160ms ease-out; }
+
+  @keyframes gunRecoil {
+    0% { transform: rotate(0deg) translateY(0); }
+    20% { transform: rotate(-12deg) translateY(8px); }
+    60% { transform: rotate(4deg) translateY(-2px); }
+    100% { transform: rotate(0deg) translateY(0); }
+  }
+  @keyframes gunClick {
+    0%, 100% { transform: rotate(0deg); }
+    30% { transform: rotate(-5deg) translateY(3px); }
+    68% { transform: rotate(4deg) translateY(-1px); }
+  }
+  @keyframes gunSway {
+    0%, 100% { transform: rotate(-9deg) translateY(2px); }
+    50% { transform: rotate(6deg) translateY(0); }
+  }
+  @keyframes flashPop {
+    0% { opacity: 1; transform: scale(0.35) rotate(0deg); }
+    100% { opacity: 0; transform: scale(1.5) rotate(35deg); }
+  }
+
+  .tray {
+    position: relative;
+    padding: 10px 12px 12px;
+    border-radius: 16px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    transition: border-color 0.15s ease;
+  }
+  .tray.returning { border-style: dashed; border-color: var(--brand); }
+  .tray-title { font-size: 12.5px; font-weight: 600; letter-spacing: 0.2px; margin-bottom: 8px; }
+  .tray.returning .tray-title::after {
+    content: " — drop here to put it back";
+    font-weight: 400;
+    color: var(--brand);
+  }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; max-height: 122px; overflow-y: auto; }
+  .chip {
+    width: 38px;
+    height: 38px;
+    padding: 3px;
+    display: grid;
+    place-items: center;
+    border-radius: 11px;
+    border: 1px solid var(--line);
+    background: var(--chip-bg);
+    cursor: grab;
+    touch-action: none;
+    transition: transform 0.12s ease, border-color 0.12s ease;
+  }
+  .chip:hover { transform: translateY(-2px); border-color: var(--brand); }
+  .chip svg { display: block; width: 100%; height: 100%; }
+  .chips-empty { font-size: 12.5px; color: var(--subtle); padding: 6px 2px; }
+
+  @media print {
+    .app { max-width: 100%; }
+    .actions { display: none; }
+    .mode-bar { display: none; }
+    .gun-holder { display: none; }
+    .chips { max-height: none; overflow: visible; }
+    .stage { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
+  }
+`;
+
+class Subscription extends RpcTarget {
+  constructor(app) {
+    super();
+    this.app = app;
+  }
+
+  update(state) {
+    this.app.setState(state);
+  }
+
+  [Symbol.dispose]() {
+    // Connection lost; the gadget stub survives reconnects, so resubscribe.
+    const app = this.app;
+    if (app.closed || app.resubscribes > 20) return;
+    app.resubscribes++;
+    Promise.resolve()
+      .then(() => app.gadget.subscribe(new Subscription(app)))
+      .catch(() => {});
+  }
+}
+
+class App {
+  constructor(gadget) {
+    this.gadget = gadget;
+    this.state = { tray: [], placed: [] };
+    this.drag = null;
+    this.resubscribes = 0;
+    this.closed = false;
+    // Gun mode is a per-viewer cursor mode, so it stays on this client only.
+    this.gunMode = false;
+    this.pointer = null;
+    this.firing = false;
+    this.fireTimer = null;
+    // Ornaments already fired but not yet reflected in the state we hold.
+    this.inFlight = new Set();
+    // Gun noises are synthesised in the browser; the module is lazy, so no
+    // audio exists until the first shot. `wasEmpty` drives the dry-magazine thunk.
+    this.sounds = new GunSounds();
+    this.wasEmpty = null;
+    this.onMove = (e) => this.handleMove(e);
+    this.onUp = (e) => this.handleUp(e);
+    this.onBlur = () => {
+      this.endDrag();
+      this.stopFiring();
+    };
+  }
+
+  mount() {
+    const style = document.createElement("style");
+    style.textContent = STYLE;
+    document.head.appendChild(style);
+
+    const applyTheme = () => {
+      const dark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+      document.body.dataset.theme = dark ? "dark" : "light";
+    };
+    applyTheme();
+    if (window.matchMedia) {
+      try {
+        window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme);
+      } catch {
+        // Older browsers: the theme is picked once.
+      }
+    }
+
+    document.body.innerHTML = "";
+    const root = document.createElement("div");
+    root.className = "app";
+    root.innerHTML = `
+      <div class="bar">
+        <div class="status" id="status">Drag ornaments onto the tree</div>
+        <div class="actions">
+          <button class="btn primary" id="shuffle" type="button">Shuffle</button>
+          <button class="btn" id="clear" type="button">Clear tree</button>
+        </div>
+      </div>
+      <div class="stage-wrap">
+        <div class="stage" id="stage">
+          ${treeSvg()}
+          <div class="overlay" id="overlay"></div>
+          <div class="empty-hint" id="emptyHint">Drag ornaments onto the tree —<br>or just tap one to hang it.</div>
+        </div>
+      </div>
+      <div class="mode-bar">
+        <button class="btn gun-btn" id="gunToggle" type="button" aria-pressed="false">
+          Toggle gun mode<span class="dot" aria-hidden="true"></span>
+        </button>
+        <span class="gun-hint" id="gunHint" hidden></span>
+        <button class="btn sound-btn" id="soundToggle" type="button" aria-pressed="true" hidden>${soundSvg(true)}<span id="soundLabel">Sound on</span></button>
+      </div>
+      <div class="tray" id="tray">
+        <div class="tray-title">Ornament box</div>
+        <div class="chips" id="chips"></div>
+      </div>
+    `;
+    document.body.appendChild(root);
+
+    const gun = document.createElement("div");
+    gun.className = "gun-holder";
+    gun.id = "gunHolder";
+    gun.innerHTML = `<div class="gun-sway" id="gunSway">
+        <div class="gun" id="gunBody">${gunSvg()}</div>
+        <div class="flash" id="gunFlash"></div>
+      </div>`;
+    document.body.appendChild(gun);
+
+    this.stage = root.querySelector("#stage");
+    this.overlay = root.querySelector("#overlay");
+    this.emptyHint = root.querySelector("#emptyHint");
+    this.trayEl = root.querySelector("#tray");
+    this.chips = root.querySelector("#chips");
+    this.status = root.querySelector("#status");
+    this.gunToggle = root.querySelector("#gunToggle");
+    this.gunHint = root.querySelector("#gunHint");
+    this.soundToggle = root.querySelector("#soundToggle");
+    this.gunHolder = gun;
+    this.gunSway = gun.querySelector("#gunSway");
+    this.gunBody = gun.querySelector("#gunBody");
+    this.gunFlash = gun.querySelector("#gunFlash");
+    this.shuffleBtn = root.querySelector("#shuffle");
+    this.updateSoundButton();
+
+    root.querySelector("#shuffle").addEventListener("click", () => {
+      // In gun mode Shuffle is a reload, and it sounds like one.
+      if (this.gunMode) this.sounds.reload();
+      this.gadget.shuffle().catch((err) => console.error(err));
+    });
+    root.querySelector("#clear").addEventListener("click", () => {
+      this.gadget.clearTree().catch((err) => console.error(err));
+    });
+    this.gunToggle.addEventListener("click", () => {
+      this.sounds.unlock(); // a click is a gesture, so audio may start here
+      this.setGunMode(!this.gunMode);
+    });
+    this.soundToggle.addEventListener("click", () => {
+      this.sounds.unlock();
+      this.sounds.setMuted(!this.sounds.muted);
+      this.updateSoundButton();
+    });
+
+    this.stage.addEventListener("pointerenter", (e) => {
+      if (this.gunMode) this.trackGun(e);
+    });
+    this.stage.addEventListener("pointermove", (e) => {
+      if (this.gunMode) this.trackGun(e);
+    });
+    this.stage.addEventListener("pointerdown", (e) => {
+      if (!this.gunMode) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      e.preventDefault();
+      this.sounds.unlock(); // the first shot must not be swallowed by autoplay rules
+      this.trackGun(e);
+      this.startFiring();
+    });
+    this.stage.addEventListener("pointerleave", () => {
+      this.stopFiring();
+      this.hideGun();
+    });
+    window.addEventListener("pointerup", () => this.stopFiring());
+    window.addEventListener("pointercancel", () => this.stopFiring());
+
+    window.addEventListener("blur", this.onBlur);
+
+    // Prime the audio on the very first interaction anywhere, not just in gun
+    // mode: browsers (and iOS above all) only let sound start from a gesture,
+    // and this is the most reliable one we are given.
+    document.addEventListener("pointerdown", () => this.sounds.unlock(), { once: true, capture: true });
+  }
+
+  // --- Gun mode ---------------------------------------------------------
+
+  setGunMode(on) {
+    this.gunMode = !!on;
+    document.body.classList.toggle("gun-mode", this.gunMode);
+    this.gunToggle.classList.toggle("on", this.gunMode);
+    this.gunToggle.setAttribute("aria-pressed", this.gunMode ? "true" : "false");
+    if (!this.gunMode) {
+      this.stopFiring();
+      this.hideGun();
+    }
+    this.updateGunState();
+  }
+
+  // The ornaments still loaded in the magazine.
+  ammo() {
+    const tray = this.state.tray || [];
+    return tray.filter((o) => !this.inFlight.has(o.id));
+  }
+
+  updateGunState() {
+    const empty = this.gunMode && this.ammo().length === 0;
+
+    // Just ran dry: a hollow thunk, once.
+    if (empty && this.wasEmpty === false) this.sounds.empty();
+    this.wasEmpty = empty;
+
+    this.gunSway.classList.toggle("empty", empty);
+    this.shuffleBtn.classList.toggle("reload", empty);
+
+    this.gunHint.hidden = !this.gunMode;
+    this.soundToggle.hidden = !this.gunMode;
+    this.gunHint.classList.toggle("warn", empty);
+    this.gunHint.textContent = empty
+      ? "Out of ornaments — press Shuffle to reload"
+      : "Hold over the tree to fire";
+
+    this.emptyHint.innerHTML = this.gunMode
+      ? "Aim at the tree<br>and hold to fire."
+      : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
+
+    // Keeps the sound button honest: it can turn into "No sound" the first
+    // time the browser refuses to play.
+    this.updateSoundButton();
+  }
+
+  updateSoundButton() {
+    const blocked = this.sounds.blocked;
+    const on = !this.sounds.muted;
+    this.soundToggle.classList.toggle("off", !on || blocked);
+    this.soundToggle.setAttribute("aria-pressed", on ? "true" : "false");
+    const label = blocked ? "No sound" : on ? "Sound on" : "Sound off";
+    this.soundToggle.innerHTML = `${soundSvg(on && !blocked)}<span id="soundLabel">${label}</span>`;
+    this.soundToggle.title = blocked
+      ? "This browser is blocking audio in this view"
+      : "Gun sounds on or off";
+  }
+
+  showGun() {
+    this.gunHolder.classList.add("visible");
+  }
+
+  hideGun() {
+    this.gunHolder.classList.remove("visible");
+  }
+
+  trackGun(e) {
+    this.pointer = { x: e.clientX, y: e.clientY };
+    this.showGun();
+    this.gunHolder.style.transform = `translate3d(${e.clientX}px, ${e.clientY}px, 0)`;
+  }
+
+  startFiring() {
+    if (!this.gunMode) return;
+    if (!this.ammo().length) {
+      // Dry fire: a short click, no ornament.
+      pulse(this.gunBody, "click", "recoil");
+      this.sounds.dryClick();
+      this.updateGunState();
+      return;
+    }
+    if (this.firing) return;
+    this.firing = true;
+    this.fireTimer = setInterval(() => this.shoot(), FIRE_INTERVAL);
+    this.shoot();
+  }
+
+  stopFiring() {
+    this.firing = false;
+    if (this.fireTimer) {
+      clearInterval(this.fireTimer);
+      this.fireTimer = null;
+    }
+  }
+
+  // One shot: stick the next ornament from the box where the muzzle is aimed.
+  shoot() {
+    if (!this.gunMode || !this.pointer) {
+      this.stopFiring();
+      return;
+    }
+
+    const ammo = this.ammo();
+    if (!ammo.length) {
+      this.stopFiring();
+      this.updateGunState();
+      return;
+    }
+
+    const rect = this.stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    // A little scatter, so a burst spreads over the branches.
+    const fx = (this.pointer.x - rect.left) / rect.width + (Math.random() - 0.5) * 0.05;
+    const fy = (this.pointer.y - rect.top) / rect.height + (Math.random() - 0.5) * 0.05;
+    const spot = snapToTree(fx, fy);
+    if (!spot) return; // aimed away from the tree: hold fire
+
+    const item = ammo[0];
+    this.inFlight.add(item.id);
+    pulse(this.gunBody, "recoil", "click");
+    pulse(this.gunFlash, "on");
+    this.sounds.shot();
+
+    let sent;
+    try {
+      sent = this.gadget.place(item.id, spot.x, spot.y);
+    } catch (err) {
+      console.error(err);
+      this.inFlight.delete(item.id);
+      this.updateGunState();
+      return;
+    }
+
+    // The synced state is the authority: the id leaves `inFlight` when the
+    // broadcast without it arrives (see setState). The timer is only a safety
+    // net, so a lost update can never jam the magazine.
+    Promise.resolve(sent).then(
+      () => setTimeout(() => this.releaseAmmo(item.id), 2000),
+      (err) => {
+        console.error(err);
+        this.releaseAmmo(item.id);
+      }
+    );
+
+    this.updateGunState();
+  }
+
+  releaseAmmo(id) {
+    this.inFlight.delete(id);
+    this.updateGunState();
+  }
+
+  async start() {
+    try {
+      await this.gadget.subscribe(new Subscription(this));
+    } catch (err) {
+      // Fall back to a one-time read so the tree is still usable.
+      console.error(err);
+      try {
+        this.setState(await this.gadget.getState());
+      } catch (err2) {
+        console.error(err2);
+      }
+    }
+  }
+
+  setState(state) {
+    this.state = state || { tray: [], placed: [] };
+    // Ornaments the box no longer holds are no longer in flight.
+    const tray = this.state.tray || [];
+    for (const id of [...this.inFlight]) {
+      if (!tray.some((o) => o.id === id)) this.inFlight.delete(id);
+    }
+    this.render();
+  }
+
+  render() {
+    const { tray = [], placed = [] } = this.state;
+
+    for (const el of [...this.overlay.querySelectorAll(".orn")]) el.remove();
+    for (const p of placed) {
+      const el = document.createElement("div");
+      el.className = "orn";
+      el.dataset.id = p.id;
+      el.style.left = `${(p.x * 100).toFixed(2)}%`;
+      el.style.top = `${(p.y * 100).toFixed(2)}%`;
+      el.style.width = `${(BASE_WIDTH * (p.size || 1)).toFixed(2)}%`;
+      el.style.transform = `translate(-50%, -50%) rotate(${p.rot || 0}deg)`;
+      el.innerHTML = svgFor(p);
+      el.addEventListener("pointerdown", (e) => this.beginDrag(e, p, false));
+      this.overlay.appendChild(el);
+    }
+    this.emptyHint.style.display = placed.length ? "none" : "block";
+
+    if (!tray.length) {
+      const empty = document.createElement("div");
+      empty.className = "chips-empty";
+      empty.textContent = "The box is empty — press Shuffle for a new set.";
+      this.chips.replaceChildren(empty);
+    } else {
+      this.chips.replaceChildren(
+        ...tray.map((o) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = "chip";
+          b.dataset.id = o.id;
+          b.title = "Drag onto the tree";
+          b.innerHTML = svgFor(o);
+          b.addEventListener("pointerdown", (e) => this.beginDrag(e, o, true));
+          return b;
+        })
+      );
+    }
+
+    this.status.textContent = placed.length
+      ? `${placed.length} on the tree · ${tray.length} in the box`
+      : "Drag ornaments onto the tree";
+
+    this.updateGunState();
+  }
+
+  beginDrag(e, item, fromTray) {
+    // In gun mode the pointer is the gun: the box is a magazine, not a source
+    // of draggable pieces.
+    if (this.gunMode) return;
+    // A drag that never received its pointerup (e.g. the pointer left the frame)
+    // must not block every drag that follows.
+    if (this.drag) this.endDrag();
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+
+    const ghost = document.createElement("div");
+    ghost.className = "ghost";
+    ghost.innerHTML = svgFor(item);
+    document.body.appendChild(ghost);
+
+    this.drag = {
+      item,
+      fromTray,
+      ghost,
+      startX: e.clientX,
+      startY: e.clientY,
+      moved: false,
+    };
+    this.placeGhost(e.clientX, e.clientY);
+    if (!fromTray) this.trayEl.classList.add("returning");
+
+    window.addEventListener("pointermove", this.onMove, { passive: false });
+    window.addEventListener("pointerup", this.onUp);
+    window.addEventListener("pointercancel", this.onUp);
+  }
+
+  placeGhost(x, y) {
+    if (!this.drag) return;
+    this.drag.ghost.style.left = `${x}px`;
+    this.drag.ghost.style.top = `${y}px`;
+  }
+
+  fractionAt(clientX, clientY) {
+    const rect = this.stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const x = (clientX - rect.left) / rect.width;
+    const y = (clientY - rect.top) / rect.height;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return null;
+    return { x, y };
+  }
+
+  handleMove(e) {
+    if (!this.drag) return;
+    e.preventDefault();
+    this.placeGhost(e.clientX, e.clientY);
+    const d = this.drag;
+    if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) > 5) d.moved = true;
+    const pt = this.fractionAt(e.clientX, e.clientY);
+    this.stage.classList.toggle("droppable", !!pt && !!snapToTree(pt.x, pt.y));
+  }
+
+  handleUp(e) {
+    if (!this.drag) return;
+    const d = this.drag;
+    this.endDrag();
+    // A cancelled pointer (e.g. the browser took over the gesture) drops nothing.
+    if (e.type === "pointercancel") return;
+
+    const pt = this.fractionAt(e.clientX, e.clientY);
+    const spot = pt ? snapToTree(pt.x, pt.y) : null;
+    let action = null;
+
+    if (spot) {
+      if (d.fromTray) action = this.gadget.place(d.item.id, spot.x, spot.y);
+      else action = this.gadget.movePlaced(d.item.id, spot.x, spot.y);
+    } else if (!d.fromTray) {
+      action = this.gadget.remove(d.item.id);
+    } else if (!d.moved) {
+      const free = this.randomSpot();
+      action = this.gadget.place(d.item.id, free.x, free.y);
+    }
+
+    if (action && typeof action.catch === "function") action.catch((err) => console.error(err));
+  }
+
+  endDrag() {
+    if (!this.drag) return;
+    this.drag.ghost.remove();
+    this.drag = null;
+    this.stage.classList.remove("droppable");
+    this.trayEl.classList.remove("returning");
+    window.removeEventListener("pointermove", this.onMove);
+    window.removeEventListener("pointerup", this.onUp);
+    window.removeEventListener("pointercancel", this.onUp);
+  }
+
+  randomSpot() {
+    for (let i = 0; i < 200; i++) {
+      const x = 0.26 + Math.random() * 0.48;
+      const y = 0.14 + Math.random() * 0.74;
+      if (snapToTree(x, y)) return { x, y };
+    }
+    return { x: 0.5, y: 0.62 };
+  }
+}
+
+const client = {
+  async main(gadget) {
+    const app = new App(gadget);
+    app.mount();
+    await app.start();
+  },
+};
+
+return client;
+})();
+
+client.main(connect(Gadget));
+
+// Link back to the site. Added here because the game clears <body> on startup;
+// "btn" is the game's own button style.
+const home = document.createElement("a");
+home.className = "btn home-link";
+home.href = "/";
+home.textContent = "← home";
+document.body.prepend(home);
+</script>
+</body>
+</html>

@@ -210,6 +210,21 @@
     height: 2rem;
     width: auto;
   }
+
+  header nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem 1.5rem;
+  }
+
+  header nav a {
+    margin-right: 0;
+  }
+
+  header nav a[aria-current="page"] {
+    color: var(--heading-color);
+    font-weight: bold;
+  }
 </style> 
   <link
   rel="stylesheet"
@@ -249,112 +264,21 @@
   <header><a href="/" class="title">
   <img src="/images/logo_white.png" alt="logo" class="logo" style="width: 80px; height: 80px;">
   <h2>cnode.phd</h2>
-</a></header>
+</a>
+<nav>
+<a href="/" aria-current="page">home</a>
+
+<a href="/blog/">blog</a>
+
+<a href="/christmas-tree/">christmas tree</a>
+
+</nav>
+</header>
   <main>
 <content>
-  <ul class="blog-posts">
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2026-04-06'>
-            06 Apr, 2026
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/humble_origins_of_folding/">The Humble Origins of Folding Schemes</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-12-01'>
-            01 Dec, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/demystifying_formal_zksnark_jargon/">Learning how to read zkSNARK papers</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-10-26'>
-            26 Oct, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/build_for_an_audience/">Create for an audience.</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-09-19'>
-            19 Sep, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/phone_rollercoaster/">Offline is like a Roller Coaster</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-08-07'>
-            07 Aug, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/resist_ai_slop/">Slop and Polish</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-08-01'>
-            01 Aug, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/intro_to_air_development_pt_2/">AIR Development Pt. 2</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-07-31'>
-            31 Jul, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/cyclotomic_fields/">Cyclotomic Fields and LatticeFold</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-07-20'>
-            20 Jul, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/intro_air_development/">Intro to AIR development</a>
-    </li>
-    
-    <li>
-      <span>
-        <i>
-          <time datetime='2025-04-29'>
-            29 Apr, 2025
-          </time>
-        </i>
-      </span>
-      <a href="https://cnode.phd/folding_with_protogalaxy/">Tree-Folding &amp; Protogalaxy</a>
-    </li>
-    
-  </ul>
-  
+  <h1 id="c-nodes-blog">c-node&rsquo;s blog</h1>
+<p>Follow my journey in search of high-performance, high-efficiency server-side zk proofs</p>
+
 </content>
 
   </main>
