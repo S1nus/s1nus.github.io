@@ -2169,6 +2169,7 @@ class App {
     this.falls = new Map();
     this.fallFrame = null;
     this.piled = new Map();
+    this.pileHeight = 0; // px above the box
 
     // The tree's sway after hits: degrees, degrees a second, and a rattle 0..1.
     this.sway = { angle: 0, speed: 0, rattle: 0 };
@@ -3032,6 +3033,8 @@ class App {
   //
   // Where an ornament ends up (box or pile) is settled in the stored state at
   // once; the fall is only drawn. Meanwhile its place is kept empty (.incoming).
+  // With the box and the pile both full it ends up nowhere: the fall is `lost`,
+  // and the ornament fades out on its way down to the pile.
 
   // Shot off the tree, by me or by somebody else. Until the state without it on
   // the tree arrives, the fall is `pending`: the ornament is still hung there.
@@ -3069,6 +3072,7 @@ class App {
       turn,
       start: performance.now(),
       pending: false,
+      lost: false,
     };
     this.falls.set(item.id, fall);
     this.poseFall(item.id, fall, fall.start);
@@ -3090,12 +3094,21 @@ class App {
     const box = this.chips.getBoundingClientRect();
     const r = (home && home.firstElementChild.getBoundingClientRect()) || box;
     const toX = r.left + r.width / 2;
-    const toY = Math.min(r.top + r.height / 2, box.bottom); // the box may be scrolled
+    const toY = fall.lost
+      ? this.trayEl.getBoundingClientRect().top - this.pileHeight
+      : Math.min(r.top + r.height / 2, box.bottom); // the box may be scrolled
 
     const t = Math.max(0, now - fall.start) / 1000;
     const depth = Math.max(1, toY - fall.y);
     const total = (-fall.vy + Math.sqrt(fall.vy ** 2 + 2 * GRAVITY * depth)) / GRAVITY;
     const done = t / total;
+    if (fall.lost) {
+      if (done >= 1) {
+        this.endFall(id);
+        return;
+      }
+      fall.el.style.opacity = Math.min(1, 2 * (1 - done));
+    }
     if (done >= 1 && home) {
       this.endFall(id);
       home.classList.remove("incoming");
@@ -3179,20 +3192,23 @@ class App {
         `translate(${(p.column * PILE_STEP) / 2}px, ${-p.row * PILE_ROW}px) rotate(${o.rot || 0}deg)`;
     }
     const top = Math.max(-1, ...[...this.piled.values()].map((p) => p.row));
-    this.trayEl.style.marginTop = top < 0 ? "" : `${top * PILE_ROW + PILE_ORNAMENT}px`;
+    this.pileHeight = top < 0 ? 0 : top * PILE_ROW + PILE_ORNAMENT;
+    this.trayEl.style.marginTop = top < 0 ? "" : `${this.pileHeight}px`;
   }
 
   render() {
     const { tray = [], placed = [], pile = [] } = this.state;
 
     // A knocked-off ornament stops being `pending` once it is off the tree here
-    // too. One that moved on while still in the air (hung again, or shuffled
-    // away) stops falling.
+    // too. One that was hung again while still in the air stops falling; one that
+    // is nowhere any more (the pile was full, or it was shuffled away) fades out.
     const hung = new Set(placed.map((o) => o.id));
     const stored = new Set([...tray, ...pile].map((o) => o.id));
     for (const [id, fall] of [...this.falls]) {
       if (fall.pending && !hung.has(id)) fall.pending = false;
-      if (!fall.pending && !stored.has(id)) this.endFall(id);
+      if (fall.pending) continue;
+      if (hung.has(id)) this.endFall(id);
+      else if (!stored.has(id)) fall.lost = true;
     }
     this.renderPile();
 
