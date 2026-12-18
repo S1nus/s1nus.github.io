@@ -20,9 +20,66 @@ const SERVER_URL = new URLSearchParams(location.search).get("server") || "wss://
 
 const CONNECT_TIMEOUT = 8000; // ms to wait for the server's welcome
 
+// Why the server would not let this page in, by the code it closes with.
+const REFUSALS = { 1013: "full", 4008: "crowded" };
+
+// The server's tick: one binary message, the same for everybody, with what
+// changed since the last one. server/wire.js packs it and describes it.
+const WIRE_TOOLS = ["hand", "gun", "ak", "heal", "text"];
+const WIRE_EFFECTS = ["ak", "gun", "dry gun", "dry ak", "reload ak", "reload heal"];
+function decodeTick(buffer) {
+  const v = new DataView(buffer);
+  const counts = { pointers: v.getUint8(1), effects: v.getUint8(2), holes: v.getUint16(8, true), closed: v.getUint16(10, true) };
+  const tick = { rev: v.getUint32(4, true), pointers: [], effects: [], holes: [], closed: [], tail: {} };
+  let o = 12;
+  for (let i = 0; i < counts.pointers; i++, o += 7) {
+    const flags = v.getUint8(o + 6);
+    tick.pointers.push({
+      n: v.getUint16(o, true),
+      x: v.getInt16(o + 2, true) / 6000,
+      y: v.getInt16(o + 4, true) / 6000,
+      tool: WIRE_TOOLS[flags & 7],
+      over: !!(flags & 8),
+      down: !!(flags & 16),
+      empty: !!(flags & 32),
+      hidden: !!(flags & 64),
+    });
+  }
+  for (let i = 0; i < counts.effects; i++, o += 7) {
+    const kind = v.getUint8(o + 2);
+    tick.effects.push({
+      n: v.getUint16(o, true),
+      kind: WIRE_EFFECTS[kind & 127],
+      hit: !!(kind & 128), // the bullet hit the tree itself
+      x: v.getInt16(o + 3, true) / 6000,
+      y: v.getInt16(o + 5, true) / 6000,
+      id: null, // the ornament or message it hit
+    });
+  }
+  for (let i = 0; i < counts.holes; i++, o += 10) {
+    tick.holes.push({
+      id: v.getUint32(o, true),
+      x: v.getUint16(o + 4, true) / 600,
+      y: v.getUint16(o + 6, true) / 600,
+      r: v.getUint16(o + 8, true) / 600,
+    });
+  }
+  for (let i = 0; i < counts.closed; i++, o += 4) tick.closed.push(v.getUint32(o, true));
+  if (o < buffer.byteLength) tick.tail = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, o)));
+  for (const [i, id] of tick.tail.hit || []) tick.effects[i].id = id;
+  return tick;
+}
+
+// One list of the tree (ornaments or messages) with a tick's changes to it.
+function applyPatch(list, { all, del = [], add = [], set = [] }) {
+  if (all) return all;
+  const changed = new Map(set.map((o) => [o.id, o]));
+  return [...list.filter((o) => !del.includes(o.id)).map((o) => (changed.has(o.id) ? { ...o, ...changed.get(o.id) } : o)), ...add];
+}
+
 class Link {
-  // `app` gets: welcome(msg), receiveState(msg), receivePlayers(msg),
-  // receiveFx(msg) and setConnection("connecting" | "online" | "offline").
+  // `app` gets: welcome(msg), receiveTick(tick), setTextWait(ms) and
+  // setConnection("connecting" | "online" | "offline" | "full" | "crowded").
   constructor(url, app) {
     this.url = url;
     this.app = app;
@@ -44,6 +101,7 @@ class Link {
       return;
     }
     this.ws = ws;
+    ws.binaryType = "arraybuffer";
     // A server behind a firewall never answers at all, and the browser can wait
     // a minute or more before it gives up: give up sooner, and say so.
     const giveUp = setTimeout(() => {
@@ -60,9 +118,13 @@ class Link {
       } catch {
         // No storage in this view: any colour will do.
       }
-      ws.send(JSON.stringify({ t: "hello", color: Number.isInteger(color) ? color : -1 }));
+      ws.send(JSON.stringify({ t: "hello", v: 2, color: Number.isInteger(color) ? color : -1 }));
     };
     ws.onmessage = (e) => {
+      if (typeof e.data !== "string") {
+        this.app.receiveTick(decodeTick(e.data));
+        return;
+      }
       let msg;
       try {
         msg = JSON.parse(e.data);
@@ -71,19 +133,21 @@ class Link {
       }
       this.receive(msg);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       clearTimeout(giveUp);
       if (this.ws !== ws) return;
       this.open = false;
       for (const call of this.calls.values()) call.reject(new Error("disconnected"));
       this.calls.clear();
-      this.reconnect();
+      this.reconnect(REFUSALS[e.code]);
     };
   }
 
-  reconnect() {
-    this.app.setConnection("offline");
-    setTimeout(() => this.connect(), this.retry);
+  // Not at the same moment as everybody else who was cut off.
+  reconnect(refusal) {
+    this.app.setConnection(refusal || "offline");
+    if (refusal) this.retry = 8000;
+    setTimeout(() => this.connect(), this.retry * (0.6 + Math.random() * 0.8));
     this.retry = Math.min(this.retry * 2, 15000);
   }
 
@@ -104,12 +168,6 @@ class Link {
       this.calls.delete(msg.id);
       if (msg.error) call.reject(new Error(msg.error));
       else call.resolve(msg);
-    } else if (msg.t === "state") {
-      this.app.receiveState(msg);
-    } else if (msg.t === "players") {
-      this.app.receivePlayers(msg);
-    } else if (msg.t === "fx") {
-      this.app.receiveFx(msg);
     } else if (msg.t === "wait") {
       this.app.setTextWait(msg.ms);
     }
@@ -860,15 +918,19 @@ const HOLE_GROWTH = 0.45;
 const HOLE_MIN = 0.5;
 const HEAL_REACH = 4;
 
-// --- other people ---
 // --- Messages ---
 const MESSAGE_HEALTH = 24; // bullets until one breaks; also in server/tree.js
 const MESSAGE_LENGTH = 60; // characters; also in server/tree.js
 const HEALTH_BAR_MS = 3000; // the health bar goes away this long after my last hit
 const PAPER = ["#fff8e7", "#f3e3bd", "#e2cb95"];
 
+// --- other people ---
 const REMOTE_LEVEL = 0.35; // how loud other people's tools are
-const PRESENCE_MS = 33; // send my pointer at most this often
+const PRESENCE_MS = 50; // send my pointer at most this often; the server's tick is as long
+const MAX_DETAILED = 25; // so many people's tools are drawn; the others are coloured arrows
+const MAX_SHOTS_HEARD = 3; // in one tick
+const MAX_DEBRIS = 500; // splinters, casings and sparks in the air at once
+const MAX_SWAY = 450; // degrees a second, however many people shoot the tree
 const NO_COLOR = "#8a94a6"; // until the server has given me a colour
 
 // The middle of the tree and half its width, as fractions of the stage.
@@ -981,7 +1043,7 @@ const HEAL_CAPACITY = TREE_AREA / 2;
 function applyHoleOp(holes, op) {
   if (op.kind === "hole") {
     if (!holes.some((h) => h.id === op.id)) {
-      holes.push({ id: op.id, x: op.x, y: op.y, r: op.r, seed: op.seed });
+      holes.push({ id: op.id, x: op.x, y: op.y, r: op.r });
       if (holes.length > MAX_HOLES) holes.splice(0, holes.length - MAX_HOLES);
     }
     return 0;
@@ -1006,25 +1068,19 @@ function applyHoleOp(holes, op) {
   return 0;
 }
 
-// How ragged a hole is, all the way round. The same seed always gives the
-// same outline, on every page.
-const jags = new Map();
-function jagFor(seed) {
-  let jag = jags.get(seed);
-  if (!jag) {
-    let s = seed >>> 0 || 1;
-    const rnd = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
-    jag = Array.from({ length: 11 }, (_, i) => (i % 2 ? 0.72 : 1) + rnd() * 0.3);
-    jags.set(seed, jag);
-  }
-  return jag;
+// How ragged a hole is, all the way round. The same hole has the same outline on
+// every page, because it comes from its id.
+function jagFor(id) {
+  let s = id >>> 0 || 1;
+  const rnd = () => (s = (Math.imul(s, 1664525) + 1013904223) >>> 0) / 4294967296;
+  return Array.from({ length: 11 }, (_, i) => (i % 2 ? 0.72 : 1) + rnd() * 0.3);
 }
 
 // A ragged bullet hole as an SVG path, at `scale` times its size (larger for
 // the splintered rim). The stage is 5:6, hence the squashed y: it makes the
 // hole round on screen.
-function holePath({ x, y, r, seed }, scale) {
-  const jag = jagFor(seed);
+function holePath({ id, x, y, r }, scale) {
+  const jag = jagFor(id);
   let d = "";
   for (let i = 0; i < jag.length; i++) {
     const a = ((Math.PI * 2) / jag.length) * i;
@@ -1035,7 +1091,7 @@ function holePath({ x, y, r, seed }, scale) {
 }
 
 const round4 = (n) => Math.round(n * 1e4) / 1e4;
-const randomId = () => Math.random().toString(36).slice(2, 12);
+const radians = (degrees) => (degrees * Math.PI) / 180;
 const safeColor = (c) => (/^#[0-9a-f]{6}$/i.test(c) ? c : NO_COLOR);
 let uidCount = 0;
 const uid = () => `u${++uidCount}`; // for ids inside SVGs drawn more than once
@@ -1053,36 +1109,12 @@ function el(tag, className) {
   return e;
 }
 
-// Lays a thin horizontal element (laser, tracer) between two points.
+// Lays a thin horizontal element (my laser) between two points.
 function stretch(e, from, to) {
   const dx = to.x - from.x;
   const dy = to.y - from.y;
   e.style.width = `${Math.hypot(dx, dy)}px`;
   e.style.transform = `translate(${from.x}px, ${from.y}px) rotate(${Math.atan2(dy, dx)}rad)`;
-}
-
-// Throws a small scrap (casing, splinter) through the air, then removes it. With
-// `text` the scrap is a letter instead, `height` px tall.
-function fling(layer, { x, y, vx, vy, spin, ms, width, height, color, text }) {
-  const el = document.createElement("i");
-  el.className = text ? "scrap letter" : "scrap";
-  el.style.width = `${width}px`;
-  el.style.height = `${height}px`;
-  if (text) {
-    el.textContent = text;
-    el.style.font = `800 ${height}px/1 system-ui, sans-serif`;
-    el.style.color = color;
-  } else el.style.background = color;
-  const frames = [];
-  for (let i = 0; i <= 8; i++) {
-    const t = ((i / 8) * ms) / 1000;
-    frames.push({
-      transform: `translate(${x + vx * t}px, ${y + vy * t + (GRAVITY / 2) * t * t}px) rotate(${spin * t}deg)`,
-      opacity: i < 6 ? 1 : (8 - i) / 2,
-    });
-  }
-  layer.appendChild(el);
-  el.animate(frames, { duration: ms }).onfinish = () => el.remove();
 }
 
 // A message as it hangs on the tree: a card in its author's colour, and the
@@ -1590,9 +1622,9 @@ const STYLE = `
   body.heal-mode .chip { cursor: default; }
   body.heal-mode .chip:hover { transform: none; border-color: var(--line); }
 
-  /* Everybody's tools, and the bits that fly off. It covers the page, not just
-     the stage: rifles stand beside the stage. Everything in it is placed every
-     frame by App.frame(). */
+  /* My tool, and behind it a canvas with everybody else's and the bits that fly
+     off. It covers the page, not just the stage: rifles stand beside the stage.
+     Everything in it is placed every frame by App.frame(). */
   .world {
     position: fixed;
     inset: 0;
@@ -1601,9 +1633,6 @@ const STYLE = `
     pointer-events: none;
   }
   .world > * { position: absolute; left: 0; top: 0; }
-
-  .peer-cursor { margin: -2px 0 0 -2px; filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.45)); }
-  .peer-cursor svg { display: block; }
 
   /* --- Heal ------------------------------------------------------------ */
   .cane { width: 0; height: 0; }
@@ -1639,17 +1668,6 @@ const STYLE = `
   .cane.wilted .vine { stroke: #7a7856; }
   /* Reloading: the ivy grows back, leaf by leaf from the tip up. */
   .cane.regrow .leaf { animation: leafGrow 0.75s ease-out both; animation-delay: calc(var(--i) * 30ms); }
-  .sparkle {
-    position: absolute;
-    left: 0;
-    top: 0;
-    width: 5px;
-    height: 5px;
-    margin: -2.5px 0 0 -2.5px;
-    border-radius: 50%;
-    background: #d3f9d8;
-    box-shadow: 0 0 6px 2px rgba(81, 207, 102, 0.85);
-  }
   @keyframes caneScrub {
     0%, 100% { transform: rotate(19deg); }
     50% { transform: rotate(31deg) translateY(-2px); }
@@ -1694,16 +1712,8 @@ const STYLE = `
     box-shadow: 0 0 5px 1px rgba(255, 30, 30, 0.75);
     opacity: 0.85;
   }
-  .ak-tracer {
-    height: 3px;
-    margin-top: -1.5px;
-    transform-origin: 0 50%;
-    border-radius: 3px;
-    background: linear-gradient(90deg, rgba(255, 214, 120, 0), #fff3c4);
-  }
   .ak-reticle { width: 44px; height: 44px; margin: -22px 0 0 -22px; }
   .ak-reticle svg { display: block; width: 100%; height: 100%; }
-  .scrap { position: absolute; left: 0; top: 0; border-radius: 1px; }
 
   .ak-hud {
     position: fixed;
@@ -1784,7 +1794,6 @@ const STYLE = `
   }
   .health.on { opacity: 1; transition-duration: 0.05s; }
   .health i { display: block; height: 100%; transition: width 0.08s linear; }
-  .scrap.letter { display: grid; place-items: center; font-style: normal; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6); }
   .blast {
     position: absolute;
     left: 0;
@@ -1887,8 +1896,101 @@ const STYLE = `
   }
 `;
 
+// --- Debris ------------------------------------------------------------
+// Whatever flies through the air for a moment, mine or anybody's: splinters,
+// casings, letters, tracers and the cane's sparks. Drawn on the canvas.
+class Debris {
+  constructor() {
+    this.bits = [];
+    this.sparkle = glow(16, [[0, "#f4fff6"], [0.28, "#d3f9d8"], [0.4, "rgba(81, 207, 102, 0.7)"], [1, "rgba(81, 207, 102, 0)"]]);
+  }
+
+  add(bit) {
+    if (document.hidden) return; // nothing is drawn, so nothing would ever land
+    if (this.bits.length >= MAX_DEBRIS) this.bits.shift();
+    this.bits.push({ start: performance.now(), ...bit });
+  }
+
+  // { x, y, vx, vy, spin, ms, width, height, color }: thrown from (x, y). With
+  // `text` it is a letter instead, `height` px tall.
+  scrap(bit) {
+    this.add({ kind: "scrap", ...bit });
+  }
+
+  tracer(from, to) {
+    this.add({ kind: "tracer", from, to, ms: 90 });
+  }
+
+  // Green sparks rising from a cane's tip, `rate` a second on average.
+  sparks(x, y, dt, rate) {
+    for (let n = rate * dt + Math.random(); n >= 1; n--) {
+      const dx = (Math.random() - 0.5) * 40;
+      this.add({ kind: "spark", x, y, dx, up: 30 + Math.random() * 40, ms: 500 + Math.random() * 400 });
+    }
+  }
+
+  draw(ctx, now) {
+    this.bits = this.bits.filter((b) => now - b.start < b.ms);
+    for (const b of this.bits) {
+      const age = Math.max(0, now - b.start);
+      const done = age / b.ms;
+      ctx.save();
+      if (b.kind === "scrap") {
+        const t = age / 1000;
+        ctx.globalAlpha = Math.min(1, (1 - done) * 4);
+        ctx.translate(b.x + b.width / 2 + b.vx * t, b.y + b.height / 2 + b.vy * t + (GRAVITY / 2) * t * t);
+        ctx.rotate(radians(b.spin * t));
+        ctx.fillStyle = b.color;
+        if (b.text) {
+          ctx.font = `800 ${b.height}px system-ui, sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.lineWidth = 2;
+          ctx.strokeStyle = "rgba(0, 0, 0, 0.35)";
+          ctx.strokeText(b.text, 0, 0);
+          ctx.fillText(b.text, 0, 0);
+        } else ctx.fillRect(-b.width / 2, -b.height / 2, b.width, b.height);
+      } else if (b.kind === "tracer") {
+        const fade = ctx.createLinearGradient(b.from.x, b.from.y, b.to.x, b.to.y);
+        fade.addColorStop(0, "rgba(255, 214, 120, 0)");
+        fade.addColorStop(1, "#fff3c4");
+        ctx.globalAlpha = 1 - done;
+        line(ctx, b.from, b.to, 3, fade);
+      } else {
+        const gone = 1 - (1 - done) ** 2;
+        const size = 16 * (1 - 0.7 * gone);
+        ctx.globalAlpha = 1 - gone;
+        ctx.drawImage(this.sparkle, b.x + b.dx * gone - size / 2, b.y - b.up * gone - size / 2, size, size);
+      }
+      ctx.restore();
+    }
+  }
+}
+
+function line(ctx, from, to, width, color) {
+  ctx.beginPath();
+  ctx.moveTo(from.x, from.y);
+  ctx.lineTo(to.x, to.y);
+  ctx.lineWidth = width;
+  ctx.strokeStyle = color;
+  ctx.stroke();
+}
+
+// A round glow as a picture, `size` px across; `stops` from the middle outwards.
+function glow(size, stops) {
+  const c = document.createElement("canvas");
+  c.width = c.height = size * 2; // sharp on screens with small pixels too
+  const ctx = c.getContext("2d");
+  const fade = ctx.createRadialGradient(size, size, 0, size, size, size);
+  for (const [at, color] of stops) fade.addColorStop(at, color);
+  ctx.fillStyle = fade;
+  ctx.fillRect(0, 0, size * 2, size * 2);
+  return c;
+}
+
 // --- Tools -----------------------------------------------------------
-// Each of these draws one tool, mine or somebody else's, in its owner's colour.
+// Pistol, MyRifle and Cane are the tool in my own hand, as elements on the page.
+// Everybody else's are drawn on the canvas, by Crowd.
 
 // The ornament gun. Its muzzle sits on the pointer.
 class Pistol {
@@ -1925,26 +2027,18 @@ class Pistol {
   click() {
     pulse(this.body, "click", "recoil");
   }
-
-  remove() {
-    this.holder.remove();
-  }
 }
 
-// An ak47 with its laser and reticle. It stands beside the tree at a fixed
-// distance, on the side its owner's pointer is on and level with it. At rest it
-// points at the middle of the tree; while firing it points at the reticle.
-// pose() draws it, once a frame.
+// How an ak47 moves, mine or somebody else's. It stands beside the tree at a
+// fixed distance, on the side its owner's pointer is on and level with it. At
+// rest it points at the middle of the tree; while firing it points at the
+// reticle. pose() works out `look`, once a frame, and whoever draws it uses that.
 class Rifle {
-  constructor(parent, scraps, sounds, color, level = 1) {
-    this.scraps = scraps;
+  constructor(debris, sounds, level = 1) {
+    this.debris = debris;
     this.sounds = sounds;
     this.level = level; // how loud its reload is
     this.onReloaded = null;
-    this.laser = el("div", "ak-laser");
-    this.body = el("div", "ak");
-    this.reticle = el("div", "ak-reticle");
-    parent.append(this.laser, this.body, this.reticle);
     Object.assign(this, {
       side: 1, // -1: left of the tree, 1: right of it
       y: null,
@@ -1959,28 +2053,8 @@ class Rifle {
       flash: 0,
       flashSize: 1,
       at: null, // where its muzzle and ejection port are, after pose()
+      look: null,
     });
-    this.setColor(color);
-    this.show(false);
-  }
-
-  setColor(color) {
-    this.body.innerHTML = akSvg(color, uid());
-    this.mag = this.body.querySelector(".ak-mag");
-    this.bolt = this.body.querySelector(".ak-bolt");
-    this.flashEl = this.body.querySelector(".ak-flash");
-    this.reticle.innerHTML = reticleSvg(color);
-  }
-
-  show(on) {
-    this.body.style.display = on ? "" : "none";
-    if (!on) this.laser.style.display = this.reticle.style.display = "none";
-  }
-
-  remove() {
-    this.laser.remove();
-    this.body.remove();
-    this.reticle.remove();
   }
 
   reload(now) {
@@ -1995,12 +2069,8 @@ class Rifle {
     this.aimUntil = now + 140;
     const { muzzle, ejector, face, scale } = this.at;
 
-    const tracer = el("div", "ak-tracer");
-    this.scraps.appendChild(tracer);
-    stretch(tracer, muzzle, to);
-    tracer.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 90 }).onfinish = () => tracer.remove();
-
-    fling(this.scraps, {
+    this.debris.tracer(muzzle, to);
+    this.debris.scrap({
       ...ejector,
       vx: -face * (60 + Math.random() * 70),
       vy: -260 - Math.random() * 90,
@@ -2008,7 +2078,7 @@ class Rifle {
       ms: 800,
       width: 4 * scale + 1,
       height: 12 * scale + 1,
-      color: "linear-gradient(90deg, #f3cf6a, #a87a1e)",
+      color: "#dcb04a",
     });
 
     this.kick = 11;
@@ -2017,7 +2087,7 @@ class Rifle {
     this.flashSize = 0.8 + Math.random() * 0.5;
   }
 
-  // Moves everything on by `dt` seconds and draws it. `stand` is where rifles
+  // Moves everything on by `dt` seconds. `stand` is where rifles
   // stand on this page (App.akStand()); `input` is { pointer, over, aiming,
   // empty } for its owner. `snap` puts it straight on target.
   pose(dt, now, stand, input, snap = false) {
@@ -2105,8 +2175,40 @@ class Rifle {
     const muzzle = at(AK_MUZZLE);
     this.at = { muzzle, ejector: at(AK_EJECTOR), face, scale };
 
+    this.look = { x: pivot.x, y: pivot.y + bob, face, scale, angle, mag, bolt };
+  }
+}
+
+// My own ak47, with its laser and reticle.
+class MyRifle extends Rifle {
+  constructor(parent, debris, sounds, color) {
+    super(debris, sounds);
+    this.laser = el("div", "ak-laser");
+    this.body = el("div", "ak");
+    this.reticle = el("div", "ak-reticle");
+    parent.append(this.laser, this.body, this.reticle);
+    this.setColor(color);
+    this.show(false);
+  }
+
+  setColor(color) {
+    this.body.innerHTML = akSvg(color, uid());
+    this.mag = this.body.querySelector(".ak-mag");
+    this.bolt = this.body.querySelector(".ak-bolt");
+    this.flashEl = this.body.querySelector(".ak-flash");
+    this.reticle.innerHTML = reticleSvg(color);
+  }
+
+  show(on) {
+    this.body.style.display = on ? "" : "none";
+    if (!on) this.laser.style.display = this.reticle.style.display = "none";
+  }
+
+  pose(dt, now, stand, input, snap = false) {
+    super.pose(dt, now, stand, input, snap);
+    const { x, y, face, scale, angle, mag, bolt } = this.look;
     this.body.style.transform =
-      `translate(${pivot.x}px, ${pivot.y + bob}px) scale(${face * scale}, ${scale}) rotate(${angle}rad) ` +
+      `translate(${x}px, ${y}px) scale(${face * scale}, ${scale}) rotate(${angle}rad) ` +
       `translate(${-AK_PIVOT.x - this.kick}px, ${-AK_PIVOT.y}px)`;
     this.mag.setAttribute("transform", `translate(${mag[0]} ${mag[1]}) rotate(${mag[2]} 134 46)`);
     this.mag.setAttribute("opacity", mag[3]);
@@ -2116,7 +2218,8 @@ class Rifle {
 
     this.laser.style.display = this.reticle.style.display = input.over ? "block" : "none";
     if (input.over) {
-      stretch(this.laser, muzzle, pointer);
+      const pointer = input.pointer || stand.center;
+      stretch(this.laser, this.at.muzzle, pointer);
       this.reticle.style.transform = `translate(${pointer.x}px, ${pointer.y}px) scale(${1 + this.kick * 0.03})`;
     }
   }
@@ -2152,112 +2255,305 @@ class Cane {
   reload() {
     pulse(this.el, "regrow");
   }
+}
 
-  remove() {
-    this.el.remove();
+// --- Everybody else ------------------------------------------------------
+
+// The tools as pictures, one for each colour. The drawings are SVG, and having
+// the browser draw those anew in every frame is far too slow for a crowd.
+// Each is [drawing, its part that counts as x, y, width, height in the drawing's
+// units, px per unit, shadow: [down, blur, strength]].
+const SPRITES = {
+  arrow: (color) => [arrowSvg(color), [0, 0, 20, 24], 1, [1, 2, 0.45]],
+  gun: (color) => [gunSvg(color), [0, 0, 64, 68], 74 / 64, [6, 10, 0.45]],
+  ak: (color) => [akPart(color, "body"), [0, 0, 270, 96], 240 / 270, [5, 6, 0.35]],
+  mag: () => [akPart(NO_COLOR, "mag"), [118, 40, 52, 60], 240 / 270],
+  bolt: () => [akPart(NO_COLOR, "bolt"), [118, 20, 26, 12], 240 / 270],
+  flash: () => [akPart(NO_COLOR, "flash"), [-12, -20, 60, 40], 1.2],
+  reticle: (color) => [reticleSvg(color), [0, 0, 44, 44], 1],
+  cane: (color) => [caneSvg(color), [-10, -10, 80, 152], 0.8, [4, 6, 0.35]],
+  wilted: (color) => [wiltedCaneSvg(color), [-10, -10, 80, 152], 0.8, [4, 6, 0.35]],
+};
+
+// The ak47 without its moving parts, or just one of those.
+function akPart(color, part) {
+  const svg = akSvg(color);
+  const moving = /<g class="ak-(\w+)"[^>]*>([\s\S]*?)<\/g>/g;
+  if (part === "body") return svg.replace(moving, "");
+  const [, , inside] = [...svg.matchAll(moving)].find(([, name]) => name === part);
+  return svg.replace(/<\/defs>[\s\S]*<\/svg>/, `</defs>${inside}</svg>`);
+}
+
+// Out of healing: the leaves are dry and nothing glows.
+function wiltedCaneSvg(color) {
+  return caneSvg(color)
+    .replace(/(class="ivy") filter="[^"]*" fill="[^"]*" stroke="[^"]*"/, '$1 fill="#9c9a6b" stroke="#6f6d48"')
+    .replace(/(class="vine"[^>]*) stroke="[^"]*"/, '$1 stroke="#7a7856"');
+}
+
+class Sprites {
+  constructor() {
+    this.all = new Map();
+  }
+
+  // Null while it is being drawn, for a few milliseconds the first time.
+  get(name, color, now) {
+    const key = `${name} ${color}`;
+    let s = this.all.get(key);
+    if (!s) this.all.set(key, (s = this.make(...SPRITES[name](color))));
+    s.usedAt = now;
+    return s.picture ? s : null;
+  }
+
+  make(svg, [x, y, w, h], scale, [down, blur, strength] = [0, 0, 0]) {
+    const margin = (down + blur) / scale;
+    const s = { picture: null, x: x - margin, y: y - margin, w: w + 2 * margin, h: h + 2 * margin };
+    const px = scale * Math.min(window.devicePixelRatio || 1, 2);
+    const size = { width: Math.ceil(s.w * px), height: Math.ceil(s.h * px) };
+    const img = new Image();
+    img.onload = () => {
+      const c = Object.assign(document.createElement("canvas"), size);
+      const ctx = c.getContext("2d");
+      if (strength) {
+        ctx.shadowColor = `rgba(0, 0, 0, ${strength})`;
+        ctx.shadowOffsetY = down * (px / scale);
+        ctx.shadowBlur = blur * (px / scale);
+      }
+      ctx.drawImage(img, 0, 0, size.width, size.height);
+      s.picture = c;
+    };
+    img.src =
+      "data:image/svg+xml," +
+      encodeURIComponent(
+        svg.replace(/<svg ([^>]*)>/, (_, attrs) => {
+          const others = attrs.replace(/(^|\s)(viewBox|width|height)="[^"]*"/g, "");
+          return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${s.x} ${s.y} ${s.w} ${s.h}" width="${size.width}" height="${size.height}" ${others}>`;
+        })
+      );
+    return s;
+  }
+
+  // Colours nobody has had for a while.
+  prune(now) {
+    for (const [key, s] of this.all) if (now - s.usedAt > 15000) this.all.delete(key);
   }
 }
 
-// Somebody else with the page open: their pointer, and whatever they hold, as
-// the server last reported it. Positions come as fractions of their stage and
-// are drawn on mine, so everybody sees them at the same place on the tree.
-class Avatar {
-  constructor(app, info) {
-    this.app = app;
-    this.id = info.id;
-    this.color = null;
-    this.p = null;
-    this.pos = null;
-    this.cursor = el("div", "peer-cursor");
-    app.world.appendChild(this.cursor);
-    this.pistol = new Pistol(app.world, NO_COLOR);
-    this.rifle = new Rifle(app.world, app.scraps, app.sounds, NO_COLOR, REMOTE_LEVEL);
-    this.cane = new Cane(app.world, NO_COLOR);
-    this.update(info);
+// Everybody else with the page open, by number: their pointers, and what they
+// hold, as the server last reported it. Positions come as fractions of their
+// stage and are drawn on mine, so everybody sees them at the same place on the
+// tree.
+class Crowd {
+  constructor(debris, sounds) {
+    this.debris = debris;
+    this.sounds = sounds;
+    this.people = new Map();
+    this.sprites = new Sprites();
+    this.detailed = new Set(); // whose tools are drawn
+    this.sortedAt = 0;
+    this.glow = glow(52, [[0, "rgba(178, 242, 187, 0.85)"], [0.52, "rgba(81, 207, 102, 0.3)"], [0.7, "rgba(81, 207, 102, 0)"]]);
+    this.muzzle = glow(34, [[0, "#ffffff"], [0.32, "#ffe08a"], [0.58, "rgba(255, 176, 60, 0.55)"], [0.72, "rgba(255, 176, 60, 0)"]]);
   }
 
-  update(info) {
-    const color = safeColor(info.color);
-    if (color !== this.color) {
-      this.color = color;
-      this.cursor.innerHTML = arrowSvg(color);
-      this.pistol.setColor(color);
-      this.rifle.setColor(color);
-      this.cane.setColor(color);
+  get size() {
+    return this.people.size;
+  }
+
+  add(n, color) {
+    this.people.set(n, {
+      n,
+      color: safeColor(color),
+      hidden: true, // until their pointer is known
+      pos: null,
+      rifle: null,
+      usedAt: -Infinity, // when they last did something with their tool
+      recoilAt: -Infinity,
+      clickAt: -Infinity,
+      regrowAt: -Infinity,
+    });
+  }
+
+  remove(n) {
+    this.detailed.delete(this.people.get(n));
+    this.people.delete(n);
+  }
+
+  clear() {
+    this.people.clear();
+    this.detailed.clear();
+  }
+
+  // Where their pointer is and what they do with it, from a tick.
+  update(n, presence, now) {
+    const p = this.people.get(n);
+    if (!p) return;
+    Object.assign(p, presence);
+    if (p.down) p.usedAt = now;
+  }
+
+  // Not everybody's tool fits on the page, and nobody could tell them apart. The
+  // people using theirs come first, then those already on show.
+  sort(now) {
+    if (now - this.sortedAt < 250) return;
+    this.sortedAt = now;
+    const armed = [...this.people.values()].filter((p) => !p.hidden && p.tool !== "hand" && p.tool !== "text");
+    const rank = (p) => (now - p.usedAt < 3000 ? 0 : 2) + (this.detailed.has(p) ? 0 : 1);
+    if (armed.length > MAX_DETAILED) armed.sort((a, b) => rank(a) - rank(b));
+    this.detailed = new Set(armed.slice(0, MAX_DETAILED));
+    this.sprites.prune(now);
+  }
+
+  rifleOf(p) {
+    return (p.rifle ||= new Rifle(this.debris, this.sounds, REMOTE_LEVEL));
+  }
+
+  // One of their shots or reloads. Returns which way a bullet flew: -1 or 1.
+  // `heard` is false when there is enough noise already.
+  effect(e, now, stand, heard) {
+    const p = this.people.get(e.n);
+    const to = { x: stand.rect.left + e.x * stand.rect.width, y: stand.rect.top + e.y * stand.rect.height };
+    const face = to.x < stand.center.x ? 1 : -1;
+    if (!p) return face;
+    p.usedAt = now;
+    const shown = this.detailed.has(p);
+    if (e.kind === "ak") {
+      if (heard) this.sounds.rifleShot(REMOTE_LEVEL);
+      if (!shown || p.tool !== "ak") return face;
+      const rifle = this.rifleOf(p);
+      rifle.pose(0, now, stand, { pointer: to, over: p.over, aiming: true, empty: false }, true);
+      rifle.fire(to, now);
+      return rifle.at.face;
     }
-    this.p = info;
-  }
-
-  // Where their pointer is on my page.
-  target(rect) {
-    return { x: rect.left + this.p.x * rect.width, y: rect.top + this.p.y * rect.height };
-  }
-
-  frame(now, dt, stand) {
-    const p = this.p;
-    const tool = p && !p.hidden ? p.tool : null;
-    const arrow = tool === "hand" || tool === "text";
-    this.cursor.style.display = arrow ? "" : "none";
-    this.pistol.show(tool === "gun");
-    this.rifle.show(tool === "ak");
-    this.cane.show(tool === "heal");
-    if (!tool) {
-      this.pos = null;
-      return;
+    if (e.kind === "gun") {
+      p.recoilAt = now;
+      if (heard) this.sounds.shot(REMOTE_LEVEL);
+    } else if (e.kind === "dry gun" || e.kind === "dry ak") {
+      if (e.kind === "dry gun") p.clickAt = now;
+      else this.rifleOf(p).climb = -0.09;
+      if (heard) this.sounds.dryClick(REMOTE_LEVEL);
+    } else if (e.kind === "reload ak") {
+      this.rifleOf(p).reload(now);
+    } else if (e.kind === "reload heal") {
+      p.regrowAt = now;
+      if (heard) this.sounds.chime(REMOTE_LEVEL);
     }
-    // Updates come 25 times a second; glide between them.
-    const goal = this.target(stand.rect);
-    const k = 1 - Math.exp(-dt / 0.05);
-    this.pos = this.pos ? { x: this.pos.x + (goal.x - this.pos.x) * k, y: this.pos.y + (goal.y - this.pos.y) * k } : goal;
-    const { x, y } = this.pos;
-
-    if (arrow) {
-      this.cursor.style.transform = `translate(${x}px, ${y}px)`;
-    } else if (tool === "gun") {
-      this.pistol.place(x, y);
-      this.pistol.setEmpty(p.empty);
-    } else if (tool === "ak") {
-      this.rifle.pose(dt, now, stand, { pointer: this.pos, over: p.over, aiming: p.down, empty: p.empty });
-    } else {
-      const active = p.down && p.over && !p.empty;
-      this.cane.place(x, y);
-      this.cane.set(active, p.empty);
-      if (active) this.app.sparkle(x, y, dt, 14);
-    }
+    return face;
   }
 
-  // One of their shots or reloads, as the server passed it on.
-  fx(msg, now, stand) {
-    const sounds = this.app.sounds;
-    if (msg.kind === "gun") {
-      this.pistol.recoil();
-      sounds.shot(REMOTE_LEVEL);
-    } else if (msg.kind === "dry") {
-      if (msg.tool === "gun") this.pistol.click();
-      else this.rifle.climb = -0.09;
-      sounds.dryClick(REMOTE_LEVEL);
-    } else if (msg.kind === "reload") {
-      if (msg.tool === "ak") this.rifle.reload(now);
-      if (msg.tool === "heal") {
-        this.cane.reload();
-        sounds.chime(REMOTE_LEVEL);
+  draw(ctx, now, dt, stand) {
+    this.sort(now);
+    const { rect } = stand;
+    const glide = 1 - Math.exp(-dt / 0.06); // between one report and the next
+    for (const p of this.people.values()) {
+      if (p.hidden) {
+        p.pos = null;
+        continue;
       }
-    } else if (msg.kind === "ak") {
-      const r = stand.rect;
-      const to = { x: r.left + msg.x * r.width, y: r.top + msg.y * r.height };
-      this.rifle.show(true);
-      this.rifle.pose(0, now, stand, { pointer: to, over: this.p ? this.p.over : true, aiming: true, empty: false }, true);
-      this.rifle.fire(to, now);
-      sounds.rifleShot(REMOTE_LEVEL);
-      this.app.bulletLanded(to, this.rifle.at.face, msg);
+      const goal = { x: rect.left + p.x * rect.width, y: rect.top + p.y * rect.height };
+      p.pos = p.pos
+        ? { x: p.pos.x + (goal.x - p.pos.x) * glide, y: p.pos.y + (goal.y - p.pos.y) * glide }
+        : goal;
+      ctx.save();
+      if (!this.detailed.has(p)) this.drawArrow(ctx, p, now);
+      else if (p.tool === "gun") this.drawGun(ctx, p, now);
+      else if (p.tool === "ak") this.drawRifle(ctx, p, now, dt, stand);
+      else this.drawCane(ctx, p, now, dt);
+      ctx.restore();
     }
   }
 
-  remove() {
-    this.cursor.remove();
-    this.pistol.remove();
-    this.rifle.remove();
-    this.cane.remove();
+  // Draws one picture where the current transform puts the drawing it is from.
+  put(ctx, name, color, now) {
+    const s = this.sprites.get(name, color, now);
+    if (s) ctx.drawImage(s.picture, s.x, s.y, s.w, s.h);
+  }
+
+  drawArrow(ctx, p, now) {
+    ctx.translate(p.pos.x - 2, p.pos.y - 2);
+    this.put(ctx, "arrow", p.color, now);
+  }
+
+  // The motions below are those of gunRecoil, gunSway and so on in the styles.
+  drawGun(ctx, p, now) {
+    const since = now - p.recoilAt;
+    const shot = since < 180 ? Math.sin((since / 180) * Math.PI * 1.35) * (1 - since / 180) : 0;
+    const clicked = now - p.clickAt < 260 ? Math.sin(((now - p.clickAt) / 260) * Math.PI * 2) : 0;
+    const sway = p.empty ? Math.sin((now / 1500) * Math.PI * 2) : 0;
+    ctx.translate(p.pos.x, p.pos.y);
+    if (since < 160) {
+      const size = 34 * (0.35 + (1.15 * since) / 160);
+      ctx.globalAlpha = 1 - since / 160;
+      ctx.drawImage(this.muzzle, -size / 2, -size / 2, size, size);
+      ctx.globalAlpha = 1;
+    }
+    ctx.translate(0, 59);
+    ctx.rotate(radians(-17 * shot - 5 * clicked + (p.empty ? 7.5 * sway - 1.5 : 0)));
+    ctx.translate(-37, -64 + 11 * shot);
+    ctx.scale(74 / 64, 74 / 64);
+    this.put(ctx, "gun", p.color, now);
+  }
+
+  drawRifle(ctx, p, now, dt, stand) {
+    const rifle = this.rifleOf(p);
+    rifle.pose(dt, now, stand, { pointer: p.pos, over: p.over, aiming: p.down, empty: p.empty });
+    const { x, y, face, scale, angle, mag, bolt } = rifle.look;
+    if (p.over) {
+      ctx.globalAlpha = 0.85;
+      line(ctx, rifle.at.muzzle, p.pos, 5, "rgba(255, 30, 30, 0.25)");
+      line(ctx, rifle.at.muzzle, p.pos, 2, "#ff3b3b");
+      ctx.globalAlpha = 1;
+    }
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(face * scale, scale);
+    ctx.rotate(angle);
+    ctx.translate(-AK_PIVOT.x - rifle.kick, -AK_PIVOT.y);
+    if (rifle.flash > 0.05) {
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, rifle.flash * 1.6);
+      ctx.translate(AK_MUZZLE.x, AK_MUZZLE.y);
+      ctx.scale(rifle.flashSize, rifle.flashSize);
+      this.put(ctx, "flash", NO_COLOR, now);
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.globalAlpha = mag[3];
+    ctx.translate(mag[0] + 134, mag[1] + 46);
+    ctx.rotate(radians(mag[2]));
+    ctx.translate(-134, -46);
+    this.put(ctx, "mag", NO_COLOR, now);
+    ctx.restore();
+    this.put(ctx, "ak", p.color, now);
+    ctx.translate(-bolt, 0);
+    this.put(ctx, "bolt", NO_COLOR, now);
+    ctx.restore();
+    if (p.over) {
+      const size = 1 + rifle.kick * 0.03;
+      ctx.translate(p.pos.x, p.pos.y);
+      ctx.scale(size, size);
+      ctx.translate(-22, -22);
+      this.put(ctx, "reticle", p.color, now);
+    }
+  }
+
+  drawCane(ctx, p, now, dt) {
+    const active = p.down && p.over && !p.empty;
+    const regrown = clamp((now - p.regrowAt) / 750, 0, 1);
+    ctx.translate(p.pos.x, p.pos.y);
+    if (active) {
+      const size = 52 * (1.02 + 0.12 * Math.sin((now / 600) * Math.PI * 2));
+      ctx.drawImage(this.glow, -size / 2, -size / 2, size, size);
+      this.debris.sparks(p.pos.x, p.pos.y, dt, 14);
+    }
+    const degrees = active ? 25 + 6 * Math.sin((now / 340) * Math.PI * 2) : p.empty ? 46 + 6 * Math.sin((now / 1600) * Math.PI * 2) : 24;
+    ctx.rotate(radians(degrees));
+    ctx.scale(0.8, 0.8);
+    ctx.translate(-30, -140);
+    if (p.empty || regrown < 1) this.put(ctx, "wilted", p.color, now);
+    if (!p.empty) {
+      ctx.globalAlpha = regrown;
+      this.put(ctx, "cane", p.color, now);
+    }
   }
 }
 
@@ -2265,7 +2561,7 @@ class App {
   constructor() {
     this.link = null; // set once mounted
     // The tree as the server last described it, and the number of its last change.
-    this.state = { tray: [], placed: [], pile: [], holes: [], messages: [] };
+    this.state = { tray: [], placed: [], pile: [], holes: new Map(), messages: [] }; // holes by id
     this.rev = 0;
     this.connection = "connecting";
     // Changes to the tree go to the server; the new state comes back to everybody.
@@ -2273,8 +2569,7 @@ class App {
     for (const name of ["place", "movePlaced", "remove", "clearTree", "shuffle"]) {
       this.gadget[name] = (...args) => this.link.call(name, ...args);
     }
-    this.me = { id: null, color: NO_COLOR };
-    this.avatars = new Map(); // everybody else, by id
+    this.me = { n: null, color: NO_COLOR };
     this.drag = null;
 
     // What I hold: "hand", "gun" (the ornament gun), "ak", "heal" or "text".
@@ -2304,6 +2599,12 @@ class App {
     // them, null until it answers.
     this.holes = [];
     this.pendingHoles = [];
+    this.holePaths = new Map(); // how each one is drawn, until it changes
+    this.holesDrawn = true; // false: to be drawn in the next frame
+
+    // The ornaments on the tree and in the box as they are on the page, by id.
+    this.hung = new Map();
+    this.boxed = new Map();
 
     // The messages on the tree, by id: { el, card, bar, shownUntil }, the last
     // being when its health bar hides again. My hits that the server's state does
@@ -2411,11 +2712,15 @@ class App {
     this.fallLayer = el("div", "fall-layer");
     document.body.appendChild(this.fallLayer);
     this.world = el("div", "world");
-    this.scraps = el("div", "");
-    this.world.appendChild(this.scraps);
+    this.canvas = el("canvas", "");
+    this.ctx = this.canvas.getContext("2d");
+    this.painted = false; // is there anything on it?
+    this.world.appendChild(this.canvas);
     document.body.appendChild(this.world);
+    this.debris = new Debris();
+    this.crowd = new Crowd(this.debris, this.sounds);
     this.pistol = new Pistol(this.world, NO_COLOR);
-    this.rifle = new Rifle(this.world, this.scraps, this.sounds, NO_COLOR);
+    this.rifle = new MyRifle(this.world, this.debris, this.sounds, NO_COLOR);
     this.rifle.onReloaded = () => this.akReloaded();
     this.cane = new Cane(this.world, NO_COLOR);
 
@@ -2594,21 +2899,19 @@ class App {
   setConnection(status) {
     if (status === this.connection) return;
     this.connection = status;
-    if (status !== "online") {
-      for (const a of this.avatars.values()) a.remove();
-      this.avatars.clear();
-    }
+    if (status !== "online") this.crowd.clear();
     this.render();
   }
 
+  // Everything, at the start of a connection or after this page fell behind.
   welcome(msg) {
-    this.me = { id: msg.id, color: safeColor(msg.color) };
+    const now = performance.now();
+    this.me = { n: msg.n, color: safeColor(msg.color) };
     this.pistol.setColor(this.me.color);
     this.rifle.setColor(this.me.color);
     this.cane.setColor(this.me.color);
-    for (const a of this.avatars.values()) a.remove();
-    this.avatars.clear();
-    for (const p of msg.players) if (p.id !== this.me.id) this.avatars.set(p.id, new Avatar(this, p));
+    this.crowd.clear();
+    for (const p of msg.players) this.meet(p, now);
     // Whatever I did while disconnected is lost: start again from the server's tree.
     this.pendingHoles = [];
     this.pendingHits = [];
@@ -2618,45 +2921,61 @@ class App {
     this.inFlight.clear();
     for (const [id, fall] of [...this.falls]) if (fall.pending) this.endFall(id);
     this.presenceKey = "";
-    this.receiveState(msg, true);
-  }
-
-  // `fresh` is the first state of a connection: what is different in it did not
-  // just happen, so nothing pops up or blows up.
-  receiveState({ rev, state }, fresh = false) {
-    this.rev = rev;
-    // My changes that this state already includes are no longer mine to draw.
-    this.pendingHoles = this.pendingHoles.filter((b) => b.rev === null || b.rev > rev);
-    this.pendingHits = this.pendingHits.filter((h) => h.rev === null || h.rev > rev);
-    this.state = { tray: [], placed: [], pile: [], holes: [], messages: [], ...state };
-    // Ornaments the box no longer holds are no longer in flight.
-    const tray = this.state.tray;
-    for (const id of [...this.inFlight]) {
-      if (!tray.some((o) => o.id === id)) this.inFlight.delete(id);
-    }
+    this.rev = msg.rev;
+    this.state = { tray: [], placed: [], pile: [], messages: [], ...msg.state };
+    this.state.holes = new Map((msg.state.holes || []).map((h) => [h.id, h]));
     this.rebuildHoles();
-    this.renderMessages(fresh);
+    this.renderMessages(true); // what is different did not just happen: nothing pops up or blows up
     this.render();
   }
 
-  receivePlayers({ players, gone }) {
-    const before = this.avatars.size;
-    for (const p of players) {
-      if (p.id === this.me.id) continue;
-      const a = this.avatars.get(p.id);
-      if (a) a.update(p);
-      else this.avatars.set(p.id, new Avatar(this, p));
-    }
-    for (const id of gone) {
-      this.avatars.get(id)?.remove();
-      this.avatars.delete(id);
-    }
-    if (this.avatars.size !== before) this.updateStatus();
+  meet({ n, color, ...presence }, now) {
+    if (n === this.me.n) return;
+    this.crowd.add(n, color);
+    this.crowd.update(n, presence, now);
   }
 
-  receiveFx(msg) {
-    const a = this.avatars.get(msg.from);
-    if (a) a.fx(msg, performance.now(), this.akStand());
+  // What changed since the last tick: first what people did, which is drawn on
+  // the tree as it was, then what became of the tree.
+  receiveTick({ rev, pointers, effects, holes, closed, tail }) {
+    const now = performance.now();
+    for (const n of tail.gone || []) this.crowd.remove(n);
+    for (const p of tail.join || []) this.meet(p, now);
+    for (const { n, ...presence } of pointers) this.crowd.update(n, presence, now);
+    if (effects.length && !document.hidden) this.receiveEffects(effects, now);
+
+    this.rev = rev;
+    // My changes that the tree now includes are no longer mine to draw.
+    const count = this.pendingHoles.length;
+    this.pendingHoles = this.pendingHoles.filter((b) => b.rev === null || b.rev > rev);
+    const hits = this.pendingHits.length;
+    this.pendingHits = this.pendingHits.filter((h) => h.rev === null || h.rev > rev);
+
+    for (const h of holes) this.state.holes.set(h.id, h);
+    for (const id of closed) this.state.holes.delete(id);
+    if (holes.length || closed.length || this.pendingHoles.length !== count) this.rebuildHoles();
+
+    for (const name of ["tray", "placed", "pile", "messages"]) {
+      if (tail[name]) this.state[name] = applyPatch(this.state[name], tail[name]);
+    }
+    if (tail.messages || this.pendingHits.length !== hits) this.renderMessages();
+    if (tail.tray || tail.placed || tail.pile) {
+      // Ornaments the box no longer holds are no longer in flight.
+      for (const id of [...this.inFlight]) if (!this.state.tray.some((o) => o.id === id)) this.inFlight.delete(id);
+      this.render();
+    } else if (tail.gone || tail.join) this.updateStatus();
+  }
+
+  receiveEffects(effects, now) {
+    const stand = this.akStand();
+    let heard = 0;
+    for (const e of effects) {
+      if (e.n === this.me.n) continue; // seen and heard already
+      const face = this.crowd.effect(e, now, stand, heard++ < MAX_SHOTS_HEARD);
+      if (e.kind !== "ak") continue;
+      const to = { x: stand.rect.left + e.x * stand.rect.width, y: stand.rect.top + e.y * stand.rect.height };
+      this.bulletLanded(to, face, e);
+    }
   }
 
   // Tells everybody else where my pointer is and what I am doing with it.
@@ -2685,12 +3004,16 @@ class App {
   updateStatus() {
     if (!this.status) return;
     if (this.connection !== "online") {
-      this.status.textContent =
-        this.connection === "connecting" ? "Connecting to the shared tree…" : "Can't reach the shared tree — retrying…";
+      this.status.textContent = {
+        connecting: "Connecting to the shared tree…",
+        offline: "Can't reach the shared tree — retrying…",
+        full: "The shared tree is full right now — trying again…",
+        crowded: "Too many people here from your network — trying again…",
+      }[this.connection];
       return;
     }
     const { tray, placed, pile } = this.state;
-    const people = this.avatars.size + 1;
+    const people = this.crowd.size + 1;
     const parts =
       placed.length || pile.length
         ? [`${placed.length} on the tree`, `${tray.length} in the box`, ...(pile.length ? [`${pile.length} on the pile`] : [])]
@@ -2718,10 +3041,32 @@ class App {
       if (m.shownUntil && now > m.shownUntil) this.hideHealth(m);
     }
 
-    for (const a of this.avatars.values()) a.frame(now, dt, stand);
+    this.paint(now, dt, stand);
+    if (!this.holesDrawn) this.drawHoles();
     this.swayTree(dt);
     this.sendPresence(now);
     this.flushHeal(now);
+  }
+
+  // Everybody else, and whatever is in the air.
+  paint(now, dt, stand) {
+    const { canvas, ctx } = this;
+    const px = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(window.innerWidth * px);
+    const height = Math.round(window.innerHeight * px);
+    if (canvas.width !== width || canvas.height !== height) {
+      Object.assign(canvas, { width, height });
+      canvas.style.width = `${window.innerWidth}px`;
+      canvas.style.height = `${window.innerHeight}px`;
+    } else if (this.painted) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+    }
+    this.painted = this.crowd.size > 0 || this.debris.bits.length > 0;
+    if (!this.painted) return;
+    ctx.setTransform(px, 0, 0, px, 0, 0);
+    this.debris.draw(ctx, now);
+    this.crowd.draw(ctx, now, dt, stand);
   }
 
   // Where rifles stand. The muzzle is just outside the stage when the page is
@@ -2739,6 +3084,7 @@ class App {
   swayTree(dt) {
     const s = this.sway;
     s.rattle *= Math.exp(-dt / 0.12);
+    s.speed = clamp(s.speed, -MAX_SWAY, MAX_SWAY);
     for (let left = dt; left > 0; left -= 0.004) {
       const step = Math.min(left, 0.004);
       s.speed += (-1900 * s.angle - 9 * s.speed) * step;
@@ -2793,7 +3139,7 @@ class App {
                   ? "Hold over holes in the tree to heal them"
                   : "Hold over the tree to fire";
 
-    this.emptyHint.innerHTML =
+    const hint =
       tool === "text"
         ? "Type a message, then<br>put it up here."
         : tool === "heal"
@@ -2801,6 +3147,7 @@ class App {
           : tool !== "hand"
             ? "Aim at the tree<br>and hold to fire."
             : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
+    if (hint !== this.hintShown) this.emptyHint.innerHTML = this.hintShown = hint;
     // Over a tree that is already shot up, the hint is only in the way.
     const { placed = [], messages = [] } = this.state;
     const covered =
@@ -2818,6 +3165,8 @@ class App {
     this.soundToggle.classList.toggle("off", !on || blocked);
     this.soundToggle.setAttribute("aria-pressed", on ? "true" : "false");
     const label = blocked ? "No sound" : on ? "Sound on" : "Sound off";
+    if (label === this.soundShown) return;
+    this.soundShown = label;
     this.soundToggle.innerHTML = `${soundSvg(on && !blocked)}<span id="soundLabel">${label}</span>`;
     this.soundToggle.title = blocked
       ? "This browser is blocking audio in this view"
@@ -2887,7 +3236,7 @@ class App {
     }
 
     // The synced state is the authority: the id leaves `inFlight` when the
-    // broadcast without it arrives (see setState). The timer is only a safety
+    // broadcast without it arrives (see receiveTick). The timer is only a safety
     // net, so a lost update can never jam the magazine.
     Promise.resolve(sent).then(
       () => setTimeout(() => this.releaseAmmo(item.id), 2000),
@@ -3037,11 +3386,10 @@ class App {
         ? { kind: "grow", id: old.id }
         : {
             kind: "hole",
-            id: randomId(),
+            id: Math.floor(Math.random() * 2 ** 32),
             x: round4(x),
             y: round4(y),
             r: round4(2.1 + Math.random() * 0.8),
-            seed: Math.floor(Math.random() * 2 ** 31),
           };
       this.treeHit(to, face, y);
     }
@@ -3059,17 +3407,15 @@ class App {
     );
   }
 
-  // Somebody else's bullet lands. The holes it made come with the server's
-  // state; here it only splinters, shakes and knocks.
-  bulletLanded(to, face, { hit, knocked, message }) {
-    if (message) {
-      this.messageHit(message, to, face);
+  // Somebody else's bullet lands, on the message or ornament `id` if any. The
+  // holes it made come separately; here it only splinters, shakes and knocks.
+  bulletLanded(to, face, { hit, id }) {
+    if (id && this.messages.has(id)) {
+      this.messageHit(id, to, face);
       return;
     }
-    if (knocked) {
-      const item = this.state.placed.find((p) => p.id === knocked);
-      if (item) this.knockOff(item, face);
-    }
+    const item = id && this.state.placed.find((p) => p.id === id);
+    if (item) this.knockOff(item, face);
     if (hit) this.treeHit(to, face, ((to.y - this.stage.getBoundingClientRect().top) / this.stage.offsetHeight) * 100);
   }
 
@@ -3084,7 +3430,7 @@ class App {
   // Splinters flying off a hit.
   scatter(x, y, face, count, colors) {
     for (let i = 0; i < count; i++) {
-      fling(this.scraps, {
+      this.debris.scrap({
         x,
         y,
         vx: (Math.random() - 0.5) * 320 + face * 50,
@@ -3163,13 +3509,13 @@ class App {
     const cost = applyHoleOp(this.holes.map((hole) => ({ ...hole })), op);
     if (cost > h.charge) op.dr = round4(op.dr * (h.charge / cost));
     const closed = cost ? applyHoleOp(this.holes, op) : 0;
-    this.sparkle(this.pointer.x, this.pointer.y, dt, closed ? 34 : 8);
+    this.debris.sparks(this.pointer.x, this.pointer.y, dt, closed ? 34 : 8);
     if (!closed) return;
 
     h.charge = Math.max(0, h.charge - closed);
     if (!h.batch) h.batch = this.changeHoles([]);
     h.batch.ops.push(op);
-    this.renderHoles();
+    this.holesDrawn = false;
     this.updateHealHud();
   }
 
@@ -3184,23 +3530,6 @@ class App {
       ({ rev }) => this.confirmHoles(batch, rev),
       () => this.confirmHoles(batch, null)
     );
-  }
-
-  // Green sparks rising from the cane's tip, `rate` a second on average.
-  sparkle(x, y, dt, rate) {
-    for (let n = rate * dt + Math.random(); n >= 1; n--) {
-      const s = el("i", "sparkle");
-      this.scraps.appendChild(s);
-      const dx = (Math.random() - 0.5) * 40;
-      const up = 30 + Math.random() * 40;
-      s.animate(
-        [
-          { transform: `translate(${x}px, ${y}px) scale(1)`, opacity: 1 },
-          { transform: `translate(${x + dx}px, ${y - up}px) scale(0.3)`, opacity: 0 },
-        ],
-        { duration: 500 + Math.random() * 400, easing: "ease-out" }
-      ).onfinish = () => s.remove();
-    }
   }
 
   // --- Text: putting a message up ------------------------------------------
@@ -3408,7 +3737,7 @@ class App {
     const size = Math.max(r.width, r.height) / 200;
     for (const [cls, from, to, ms] of [["blast", 0.3, 1.5, 380], ["blast ring", 0.2, 2.2, 480]]) {
       const e = el("div", cls);
-      this.scraps.appendChild(e);
+      this.world.appendChild(e);
       e.animate(
         [
           { transform: `translate(${center.x}px, ${center.y}px) scale(${size * from})`, opacity: 1 },
@@ -3434,11 +3763,11 @@ class App {
       const b = range.getBoundingClientRect();
       if (!letter.trim() || !b.width) continue;
       const fly = outward(b.left + b.width / 2, b.top + b.height / 2, 420);
-      fling(this.scraps, { ...fly, x: b.left, y: b.top, ms: 800 + Math.random() * 500, width: b.width, height: b.height * 0.85, color: "#fff8e7", text: letter });
+      this.debris.scrap({ ...fly, x: b.left, y: b.top, ms: 800 + Math.random() * 500, width: b.width, height: b.height * 0.85, color: "#fff8e7", text: letter });
     }
     for (let i = 0; i < 36; i++) {
       const fly = outward(r.left + Math.random() * r.width, r.top + Math.random() * r.height, 520);
-      fling(this.scraps, {
+      this.debris.scrap({
         ...fly,
         ms: 550 + Math.random() * 500,
         width: 4 + Math.random() * 7,
@@ -3454,12 +3783,12 @@ class App {
   // --- Holes -------------------------------------------------------------
 
   // Applies my own changes to the holes now, and keeps them until the server's
-  // state includes them (see receiveState and confirmHoles).
+  // tree includes them (see receiveTick and confirmHoles).
   changeHoles(ops) {
     for (const op of ops) applyHoleOp(this.holes, op);
     const batch = { ops: [...ops], rev: null };
     this.pendingHoles.push(batch);
-    if (ops.length) this.renderHoles();
+    if (ops.length) this.holesDrawn = false;
     return batch;
   }
 
@@ -3473,18 +3802,29 @@ class App {
   }
 
   rebuildHoles() {
-    const holes = (this.state.holes || []).map((h) => ({ ...h }));
+    const holes = [...this.state.holes.values()].map((h) => ({ ...h }));
     for (const batch of this.pendingHoles) for (const op of batch.ops) applyHoleOp(holes, op);
     this.holes = holes;
-    this.renderHoles();
+    this.holesDrawn = false;
   }
 
-  renderHoles() {
-    const draw = (id, scale) =>
-      this.treeRig.querySelector(id).setAttribute("d", this.holes.map((h) => holePath(h, scale)).join(""));
-    draw("#holeScorch", 1.5);
-    draw("#holeWood", 1.2);
-    draw("#holeCut", 1);
+  // At most once a frame, however many shots landed, and only the holes that
+  // changed are worked out anew.
+  drawHoles() {
+    this.holesDrawn = true;
+    const before = this.holePaths;
+    const layers = [["#holeScorch", 1.5], ["#holeWood", 1.2], ["#holeCut", 1]];
+    this.holePaths = new Map();
+    for (const h of this.holes) {
+      let drawn = before.get(h.id);
+      if (!drawn || drawn.r !== h.r || drawn.x !== h.x || drawn.y !== h.y) {
+        drawn = { ...h, paths: layers.map(([, scale]) => holePath(h, scale)) };
+      }
+      this.holePaths.set(h.id, drawn);
+    }
+    const all = [...this.holePaths.values()];
+    layers.forEach(([id], i) => this.treeRig.querySelector(id).setAttribute("d", all.map((h) => h.paths[i]).join("")));
+    if (!before.size !== !all.length) this.updateGunState(); // the hint depends on whether there are any
   }
 
   // --- Falling ornaments ------------------------------------------------
@@ -3497,7 +3837,7 @@ class App {
   // Shot off the tree, by me or by somebody else. Until the state without it on
   // the tree arrives, the fall is `pending`: the ornament is still hung there.
   knockOff(item, face) {
-    const el = this.overlay.querySelector(`[data-id="${item.id}"]`);
+    const el = this.hung.get(item.id);
     if (!el || this.falls.has(item.id)) return;
     el.style.opacity = 0;
     const fall = this.drop(item, el, {
@@ -3548,7 +3888,7 @@ class App {
   // gets it to its place by then. The place is looked up every time, because the
   // box and the pile can shift while the ornament is in the air.
   poseFall(id, fall, now) {
-    const home = this.piled.get(id)?.el || this.chips.querySelector(`[data-id="${id}"]`);
+    const home = this.piled.get(id)?.el || this.boxed.get(id);
     const box = this.chips.getBoundingClientRect();
     const r = (home && home.firstElementChild.getBoundingClientRect()) || box;
     const toX = r.left + r.width / 2;
@@ -3670,45 +4010,57 @@ class App {
     }
     this.renderPile();
 
-    for (const el of [...this.overlay.querySelectorAll(".orn")]) el.remove();
-    for (const p of placed) {
-      if (this.falls.has(p.id)) continue; // already on its way down
-      const el = document.createElement("div");
-      el.className = "orn";
-      el.dataset.id = p.id;
-      el.style.left = `${(p.x * 100).toFixed(2)}%`;
-      el.style.top = `${(p.y * 100).toFixed(2)}%`;
-      el.style.width = `${(BASE_WIDTH * (p.size || 1)).toFixed(2)}%`;
-      el.style.transform = `translate(-50%, -50%) rotate(${p.rot || 0}deg)`;
-      el.innerHTML = svgFor(p);
-      el.addEventListener("pointerdown", (e) => this.beginDrag(e, p, false));
-      this.overlay.appendChild(el);
-    }
-
+    // Elements are kept from one render to the next: there can be hundreds, and
+    // with many people playing something changes all the time.
+    const onTree = placed.filter((p) => !this.falls.has(p.id)); // the others are on their way down
+    this.arrange(this.overlay, this.hung, onTree, "div", (e, p) => {
+      e.className = "orn";
+      e.style.left = `${(p.x * 100).toFixed(2)}%`;
+      e.style.top = `${(p.y * 100).toFixed(2)}%`;
+      e.style.width = `${(BASE_WIDTH * (p.size || 1)).toFixed(2)}%`;
+      e.style.transform = `translate(-50%, -50%) rotate(${p.rot || 0}deg)`;
+      e.style.opacity = ""; // it may have been knocked off, and then not
+    });
+    if (tray.length) this.chips.querySelector(".chips-empty")?.remove();
+    this.arrange(this.chips, this.boxed, tray, "button", (e, o) => {
+      e.type = "button";
+      e.title = "Drag onto the tree";
+      e.className = this.falls.has(o.id) ? "chip incoming" : "chip";
+      e.style.visibility = this.inFlight.has(o.id) ? "hidden" : ""; // on its way to the tree
+    });
     if (!tray.length) {
-      const empty = document.createElement("div");
-      empty.className = "chips-empty";
+      const empty = this.chips.firstElementChild || this.chips.appendChild(el("div", "chips-empty"));
       empty.textContent =
         this.connection === "online" ? "The box is empty — press Shuffle for a new set." : "Waiting for the shared tree…";
-      this.chips.replaceChildren(empty);
-    } else {
-      this.chips.replaceChildren(
-        ...tray.map((o) => {
-          const b = document.createElement("button");
-          b.type = "button";
-          b.className = this.falls.has(o.id) ? "chip incoming" : "chip";
-          b.dataset.id = o.id;
-          if (this.inFlight.has(o.id)) b.style.visibility = "hidden"; // on its way to the tree
-          b.title = "Drag onto the tree";
-          b.innerHTML = svgFor(o);
-          b.addEventListener("pointerdown", (e) => this.beginDrag(e, o, true));
-          return b;
-        })
-      );
     }
 
     this.updateStatus();
     this.updateGunState();
+  }
+
+  // Brings the elements in `parent`, kept by id in `kept`, in line with `items`:
+  // one for each, in the same order. `dress` sets whatever can change.
+  arrange(parent, kept, items, tag, dress) {
+    const ids = new Set(items.map((o) => o.id));
+    for (const [id, e] of kept) {
+      if (ids.has(id)) continue;
+      e.remove();
+      kept.delete(id);
+    }
+    let next = parent.firstElementChild;
+    for (const o of items) {
+      let e = kept.get(o.id);
+      if (!e) {
+        e = document.createElement(tag);
+        e.dataset.id = o.id;
+        e.innerHTML = svgFor(o);
+        e.addEventListener("pointerdown", (ev) => this.beginDrag(ev, o, kept === this.boxed));
+        kept.set(o.id, e);
+      }
+      dress(e, o);
+      if (e === next) next = next.nextElementSibling;
+      else parent.insertBefore(e, next);
+    }
   }
 
   beginDrag(e, item, fromTray) {
