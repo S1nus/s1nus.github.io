@@ -110,6 +110,8 @@ class Link {
       this.app.receivePlayers(msg);
     } else if (msg.t === "fx") {
       this.app.receiveFx(msg);
+    } else if (msg.t === "wait") {
+      this.app.setTextWait(msg.ms);
     }
   }
 
@@ -676,6 +678,23 @@ class GunSounds {
     this.playClip(this.mediaClips().empty, 0.4);
   }
 
+  // A message blowing up: a crack, a deep boom and debris.
+  boom(level = 1) {
+    if (this.muted) return;
+    this.level = level;
+    if (this.webAudioReady()) {
+      const t = this.ctx.currentTime + 0.001;
+      this.noiseHit(t, { dur: 0.1, freq: 2600, q: 0.6, gain: 0.5, decay: 0.08 });
+      this.noiseHit(t, { dur: 0.45, freq: 700, q: 0.4, gain: 0.7, decay: 0.42 });
+      this.sweep(t, { type: "sine", from: 150, to: 28, dur: 0.6, gain: 0.7 });
+      for (let i = 0; i < 6; i++) {
+        this.noiseHit(t + 0.14 + Math.random() * 0.4, { dur: 0.05, freq: 1800 + Math.random() * 2500, q: 2, gain: 0.07, decay: 0.05 });
+      }
+      return;
+    }
+    this.playClip(this.mediaClips().rifleShot[0], 0.9 * level);
+  }
+
   // The heal tool's ivy growing back: three soft rising notes. (Web Audio only:
   // it is a nicety, not worth a recording.)
   chime(level = 1) {
@@ -842,6 +861,12 @@ const HOLE_MIN = 0.5;
 const HEAL_REACH = 4;
 
 // --- other people ---
+// --- Messages ---
+const MESSAGE_HEALTH = 24; // bullets until one breaks; also in server/tree.js
+const MESSAGE_LENGTH = 60; // characters; also in server/tree.js
+const HEALTH_BAR_MS = 3000; // the health bar goes away this long after my last hit
+const PAPER = ["#fff8e7", "#f3e3bd", "#e2cb95"];
+
 const REMOTE_LEVEL = 0.35; // how loud other people's tools are
 const PRESENCE_MS = 33; // send my pointer at most this often
 const NO_COLOR = "#8a94a6"; // until the server has given me a colour
@@ -1036,13 +1061,18 @@ function stretch(e, from, to) {
   e.style.transform = `translate(${from.x}px, ${from.y}px) rotate(${Math.atan2(dy, dx)}rad)`;
 }
 
-// Throws a small scrap (casing, splinter) through the air, then removes it.
-function fling(layer, { x, y, vx, vy, spin, ms, width, height, color }) {
+// Throws a small scrap (casing, splinter) through the air, then removes it. With
+// `text` the scrap is a letter instead, `height` px tall.
+function fling(layer, { x, y, vx, vy, spin, ms, width, height, color, text }) {
   const el = document.createElement("i");
-  el.className = "scrap";
+  el.className = text ? "scrap letter" : "scrap";
   el.style.width = `${width}px`;
   el.style.height = `${height}px`;
-  el.style.background = color;
+  if (text) {
+    el.textContent = text;
+    el.style.font = `800 ${height}px/1 system-ui, sans-serif`;
+    el.style.color = color;
+  } else el.style.background = color;
   const frames = [];
   for (let i = 0; i <= 8; i++) {
     const t = ((i / 8) * ms) / 1000;
@@ -1053,6 +1083,26 @@ function fling(layer, { x, y, vx, vy, spin, ms, width, height, color }) {
   }
   layer.appendChild(el);
   el.animate(frames, { duration: ms }).onfinish = () => el.remove();
+}
+
+// A message as it hangs on the tree: a card in its author's colour, and the
+// health bar above it.
+function messageEl({ text, color, rot = 0 }) {
+  const e = el("div", "message");
+  e.style.setProperty("--color", safeColor(color));
+  e.style.setProperty("--rot", `${Number(rot) || 0}deg`);
+  const card = el("div", "message-card");
+  card.textContent = text;
+  const health = el("div", "health");
+  health.appendChild(el("i", ""));
+  e.append(card, health);
+  return e;
+}
+
+// 272000 ms -> "4:32"
+function clockTime(ms) {
+  const s = Math.ceil(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
 }
 
 // The next free place on the pile, given the taken ones as "row,column" keys.
@@ -1416,7 +1466,7 @@ const STYLE = `
   }
   .stage.droppable { box-shadow: inset 0 0 0 2px rgba(255, 214, 102, 0.85), 0 8px 22px rgba(0, 0, 0, 0.16); }
 
-  /* The tree and everything hanging on it, so that a hit shakes them together. */
+  /* The tree and everything on it, so that a hit shakes them together. */
   .tree-rig { position: absolute; inset: 0; transform-origin: 50% 97%; will-change: transform; }
   .tree { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
   .overlay { position: absolute; inset: 0; }
@@ -1590,6 +1640,9 @@ const STYLE = `
   /* Reloading: the ivy grows back, leaf by leaf from the tip up. */
   .cane.regrow .leaf { animation: leafGrow 0.75s ease-out both; animation-delay: calc(var(--i) * 30ms); }
   .sparkle {
+    position: absolute;
+    left: 0;
+    top: 0;
     width: 5px;
     height: 5px;
     margin: -2.5px 0 0 -2.5px;
@@ -1678,6 +1731,92 @@ const STYLE = `
   .ak-count.warn { color: var(--brand); }
   .ak-hud .btn:disabled { opacity: 0.45; cursor: default; border-color: var(--line); }
 
+  /* --- Messages -------------------------------------------------------- */
+  /* Sized in cqw, hundredths of the stage's width, so that a message covers the
+     same part of the tree on every screen. */
+  .messages { position: absolute; inset: 0; container-type: inline-size; pointer-events: none; }
+  .message {
+    position: absolute;
+    width: max-content;
+    max-width: 46cqw;
+    transform: translate(-50%, -50%) rotate(var(--rot));
+  }
+  .message-card {
+    position: relative;
+    padding: 1.7cqw 2.6cqw 1.5cqw;
+    border: 0.8cqw solid var(--color);
+    border-radius: 1.8cqw;
+    background: linear-gradient(#fffdf6, #f7e9c8);
+    color: #2b2118;
+    font: 700 4.1cqw/1.22 system-ui, sans-serif;
+    text-align: center;
+    overflow-wrap: anywhere;
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.45);
+  }
+  /* The pin that holds it. */
+  .message-card::before {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: -1.7cqw;
+    width: 2.6cqw;
+    height: 2.6cqw;
+    margin-left: -1.3cqw;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #ffffff, var(--color) 55%);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+  }
+  .message.preview { opacity: 0.72; }
+  .message.preview.nowhere { opacity: 0.28; }
+  .health {
+    position: absolute;
+    left: 50%;
+    bottom: calc(100% + 2.4cqw);
+    width: max(100%, 18cqw);
+    height: 7px;
+    transform: translateX(-50%);
+    overflow: hidden;
+    border-radius: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.85);
+    background: rgba(0, 0, 0, 0.65);
+    opacity: 0;
+    transition: opacity 0.3s ease;
+  }
+  .health.on { opacity: 1; transition-duration: 0.05s; }
+  .health i { display: block; height: 100%; transition: width 0.08s linear; }
+  .scrap.letter { display: grid; place-items: center; font-style: normal; text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6); }
+  .blast {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 200px;
+    height: 200px;
+    margin: -100px 0 0 -100px;
+    border-radius: 50%;
+    background: radial-gradient(circle, #ffffff 0%, #ffe08a 26%, rgba(255, 140, 40, 0.75) 48%, rgba(255, 90, 20, 0) 70%);
+  }
+  .blast.ring { background: none; border: 5px solid rgba(255, 236, 190, 0.9); }
+
+  .text-panel { display: flex; align-items: center; gap: 10px; }
+  .text-panel[hidden] { display: none; }
+  .text-panel input {
+    flex: 1;
+    min-width: 0;
+    font: inherit;
+    font-size: 16px; /* smaller, and iOS zooms in on it */
+    padding: 8px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--fg);
+  }
+  .text-panel input:focus { outline: none; border-color: var(--brand); }
+  .text-count { font-size: 12.5px; color: var(--subtle); font-variant-numeric: tabular-nums; }
+  body.text-mode .stage,
+  body.text-mode .stage .orn { cursor: pointer; }
+  body.text-mode .chip, body.text-mode .pile-orn { cursor: default; }
+  body.text-mode .chip:hover { transform: none; border-color: var(--line); }
+
   .tray {
     position: relative;
     padding: 10px 12px 12px;
@@ -1742,7 +1881,7 @@ const STYLE = `
     .app { max-width: 100%; }
     .actions { display: none; }
     .mode-bar { display: none; }
-    .world, .ak-hud, .fall-layer { display: none; }
+    .world, .ak-hud, .text-panel, .fall-layer { display: none; }
     .chips { max-height: none; overflow: visible; }
     .stage { print-color-adjust: exact; -webkit-print-color-adjust: exact; }
   }
@@ -2057,7 +2196,8 @@ class Avatar {
   frame(now, dt, stand) {
     const p = this.p;
     const tool = p && !p.hidden ? p.tool : null;
-    this.cursor.style.display = tool === "hand" ? "" : "none";
+    const arrow = tool === "hand" || tool === "text";
+    this.cursor.style.display = arrow ? "" : "none";
     this.pistol.show(tool === "gun");
     this.rifle.show(tool === "ak");
     this.cane.show(tool === "heal");
@@ -2071,7 +2211,7 @@ class Avatar {
     this.pos = this.pos ? { x: this.pos.x + (goal.x - this.pos.x) * k, y: this.pos.y + (goal.y - this.pos.y) * k } : goal;
     const { x, y } = this.pos;
 
-    if (tool === "hand") {
+    if (arrow) {
       this.cursor.style.transform = `translate(${x}px, ${y}px)`;
     } else if (tool === "gun") {
       this.pistol.place(x, y);
@@ -2125,7 +2265,7 @@ class App {
   constructor() {
     this.link = null; // set once mounted
     // The tree as the server last described it, and the number of its last change.
-    this.state = { tray: [], placed: [], pile: [], holes: [] };
+    this.state = { tray: [], placed: [], pile: [], holes: [], messages: [] };
     this.rev = 0;
     this.connection = "connecting";
     // Changes to the tree go to the server; the new state comes back to everybody.
@@ -2137,7 +2277,7 @@ class App {
     this.avatars = new Map(); // everybody else, by id
     this.drag = null;
 
-    // What I hold: "hand", "gun" (the ornament gun), "ak" or "heal".
+    // What I hold: "hand", "gun" (the ornament gun), "ak", "heal" or "text".
     this.tool = "hand";
     this.pointer = null; // last known pointer position, anywhere on the page
     this.over = false; // is it over the stage?
@@ -2164,6 +2304,15 @@ class App {
     // them, null until it answers.
     this.holes = [];
     this.pendingHoles = [];
+
+    // The messages on the tree, by id: { el, card, bar, shownUntil }, the last
+    // being when its health bar hides again. My hits that the server's state does
+    // not include yet are `pendingHits`, { id, rev } with rev as above.
+    this.messages = new Map();
+    this.pendingHits = [];
+    // The text tool. `readyAt` is when I may put up the next message; `sending` is
+    // the place of one on its way to the server, and `sentId` its id after that.
+    this.text = { readyAt: 0, down: false, sending: null, sentId: null, problem: "", problemUntil: 0, shown: "" };
 
     // Ornaments in the air, by id, and those lying on the pile: { el, row, column }.
     this.falls = new Map();
@@ -2216,6 +2365,7 @@ class App {
           <div class="tree-rig" id="treeRig">
             ${treeSvg()}
             <div class="overlay" id="overlay"></div>
+            <div class="messages" id="messages"></div>
           </div>
           <div class="empty-hint" id="emptyHint">Drag ornaments onto the tree —<br>or just tap one to hang it.</div>
         </div>
@@ -2230,8 +2380,15 @@ class App {
         <button class="btn gun-btn" id="healToggle" type="button" aria-pressed="false">
           Toggle heal<span class="dot" aria-hidden="true"></span>
         </button>
+        <button class="btn gun-btn" id="textToggle" type="button" aria-pressed="false">
+          Toggle text<span class="dot" aria-hidden="true"></span>
+        </button>
         <span class="gun-hint" id="gunHint" hidden></span>
         <button class="btn sound-btn" id="soundToggle" type="button" aria-pressed="true">${soundSvg(true)}<span id="soundLabel">Sound on</span></button>
+      </div>
+      <div class="text-panel" id="textPanel" hidden>
+        <input id="textInput" type="text" maxlength="${MESSAGE_LENGTH}" placeholder="Your message" aria-label="Your message" autocomplete="off" enterkeyhint="done">
+        <span class="text-count" id="textCount" aria-hidden="true"></span>
       </div>
       <div class="ak-hud" id="akHud" hidden>
         <div class="ak-rounds" id="akRounds" role="img">${`<span>${bulletSvg()}</span>`.repeat(AK_ROUNDS)}</div>
@@ -2286,6 +2443,15 @@ class App {
     this.healFill = $("healFill");
     this.healCount = $("healCount");
     this.healReload = $("healReload");
+    this.messagesEl = $("messages");
+    this.textToggle = $("textToggle");
+    this.textPanel = $("textPanel");
+    this.textInput = $("textInput");
+    this.textCount = $("textCount");
+    this.preview = messageEl({ text: "", color: NO_COLOR });
+    this.preview.classList.add("preview");
+    this.preview.style.display = "none";
+    this.messagesEl.appendChild(this.preview);
     this.updateSoundButton();
     this.updateAkHud();
     this.updateHealHud();
@@ -2299,7 +2465,7 @@ class App {
     $("clear").addEventListener("click", () => {
       this.gadget.clearTree().catch((err) => console.error(err));
     });
-    for (const [button, tool] of [[this.gunToggle, "gun"], [this.akToggle, "ak"], [this.healToggle, "heal"]]) {
+    for (const [button, tool] of [[this.gunToggle, "gun"], [this.akToggle, "ak"], [this.healToggle, "heal"], [this.textToggle, "text"]]) {
       button.addEventListener("click", () => {
         this.sounds.unlock(); // a click is a gesture, so audio may start here
         this.setTool(this.tool === tool ? "hand" : tool);
@@ -2317,6 +2483,13 @@ class App {
       if (e.repeat || e.metaKey || e.ctrlKey || e.altKey || (e.key !== "r" && e.key !== "R")) return;
       if (this.tool === "ak") this.reloadAk();
       if (this.tool === "heal") this.reloadHeal();
+    });
+    this.textInput.addEventListener("input", () => {
+      this.text.problemUntil = 0;
+      this.updateText();
+    });
+    this.textInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) this.textInput.blur(); // on a phone the keyboard covers the tree
     });
     this.soundToggle.addEventListener("click", () => {
       this.sounds.unlock();
@@ -2341,6 +2514,7 @@ class App {
       if (this.tool === "gun") this.startFiring();
       if (this.tool === "ak") this.startAk();
       if (this.tool === "heal") this.startHeal();
+      if (this.tool === "text") this.text.down = true;
     });
     this.stage.addEventListener("pointerleave", () => {
       this.letGo();
@@ -2348,6 +2522,11 @@ class App {
     });
     for (const type of ["pointerup", "pointercancel"]) {
       window.addEventListener(type, (e) => {
+        // A message goes up on release, so that a finger can drag it into place.
+        if (type === "pointerup" && this.text.down) {
+          this.trackPointer(e);
+          this.hangText();
+        }
         this.letGo();
         if (e.pointerType !== "mouse") this.pointerGone = true; // a lifted finger points at nothing
       });
@@ -2376,11 +2555,12 @@ class App {
     this.pointerGone = false;
   }
 
-  // The trigger (or the cane) is released.
+  // The trigger (or the cane, or the message) is released.
   letGo() {
     this.stopFiring();
     this.stopAk();
     this.heal.down = false;
+    this.text.down = false;
   }
 
   setTool(tool) {
@@ -2394,7 +2574,7 @@ class App {
     if (this.heal.reloadStart !== null) this.healReloaded();
     this.tool = tool;
     this.rifle.y = null; // comes out level with the pointer instead of gliding there
-    for (const [name, button] of [["gun", this.gunToggle], ["ak", this.akToggle], ["heal", this.healToggle]]) {
+    for (const [name, button] of [["gun", this.gunToggle], ["ak", this.akToggle], ["heal", this.healToggle], ["text", this.textToggle]]) {
       const on = tool === name;
       document.body.classList.toggle(`${name}-mode`, on);
       button.classList.toggle("on", on);
@@ -2402,8 +2582,11 @@ class App {
     }
     this.akHud.hidden = tool !== "ak";
     this.healHud.hidden = tool !== "heal";
+    this.textPanel.hidden = tool !== "text";
     this.updateAkHud();
     this.updateHealHud(true);
+    this.updateText();
+    if (tool === "text") this.textInput.focus({ preventScroll: true });
   }
 
   // --- The connection, and everybody else ---------------------------------
@@ -2428,24 +2611,31 @@ class App {
     for (const p of msg.players) if (p.id !== this.me.id) this.avatars.set(p.id, new Avatar(this, p));
     // Whatever I did while disconnected is lost: start again from the server's tree.
     this.pendingHoles = [];
+    this.pendingHits = [];
     this.heal.batch = null;
+    this.text.sending = this.text.sentId = null;
+    this.setTextWait(msg.wait);
     this.inFlight.clear();
     for (const [id, fall] of [...this.falls]) if (fall.pending) this.endFall(id);
     this.presenceKey = "";
-    this.receiveState(msg);
+    this.receiveState(msg, true);
   }
 
-  receiveState({ rev, state }) {
+  // `fresh` is the first state of a connection: what is different in it did not
+  // just happen, so nothing pops up or blows up.
+  receiveState({ rev, state }, fresh = false) {
     this.rev = rev;
     // My changes that this state already includes are no longer mine to draw.
     this.pendingHoles = this.pendingHoles.filter((b) => b.rev === null || b.rev > rev);
-    this.state = { tray: [], placed: [], pile: [], holes: [], ...state };
+    this.pendingHits = this.pendingHits.filter((h) => h.rev === null || h.rev > rev);
+    this.state = { tray: [], placed: [], pile: [], holes: [], messages: [], ...state };
     // Ornaments the box no longer holds are no longer in flight.
     const tray = this.state.tray;
     for (const id of [...this.inFlight]) {
       if (!tray.some((o) => o.id === id)) this.inFlight.delete(id);
     }
     this.rebuildHoles();
+    this.renderMessages(fresh);
     this.render();
   }
 
@@ -2523,6 +2713,10 @@ class App {
     if (this.tool === "ak") this.tickAk(now, dt, stand);
     this.cane.show(this.tool === "heal" && this.over && here);
     if (this.tool === "heal") this.tickHeal(now, dt, stand.rect);
+    this.tickText();
+    for (const m of this.messages.values()) {
+      if (m.shownUntil && now > m.shownUntil) this.hideHealth(m);
+    }
 
     for (const a of this.avatars.values()) a.frame(now, dt, stand);
     this.swayTree(dt);
@@ -2581,30 +2775,37 @@ class App {
     const healReloading = tool === "heal" && this.heal.reloadStart !== null;
     const healEmpty = tool === "heal" && !healReloading && this.heal.charge <= 0;
     this.gunHint.hidden = tool === "hand";
-    this.gunHint.classList.toggle("warn", empty || akEmpty || healEmpty);
-    this.gunHint.textContent = empty
-      ? "Out of ornaments — press Shuffle to reload"
-      : akEmpty
-        ? "Out of bullets — press Reload"
-        : healEmpty
-          ? "Out of healing — press Reload"
-          : akReloading
-            ? "Reloading…"
-            : healReloading
-              ? "The ivy is growing back…"
-              : tool === "heal"
-                ? "Hold over holes in the tree to heal them"
-                : "Hold over the tree to fire";
+    const textHint = tool === "text" ? this.textHint() : null;
+    this.gunHint.classList.toggle("warn", empty || akEmpty || healEmpty || !!(textHint && textHint.warn));
+    this.gunHint.textContent = textHint
+      ? textHint.text
+      : empty
+        ? "Out of ornaments — press Shuffle to reload"
+        : akEmpty
+          ? "Out of bullets — press Reload"
+          : healEmpty
+            ? "Out of healing — press Reload"
+            : akReloading
+              ? "Reloading…"
+              : healReloading
+                ? "The ivy is growing back…"
+                : tool === "heal"
+                  ? "Hold over holes in the tree to heal them"
+                  : "Hold over the tree to fire";
 
     this.emptyHint.innerHTML =
-      tool === "heal"
-        ? "Hold the cane over a hole<br>to heal it."
-        : tool !== "hand"
-          ? "Aim at the tree<br>and hold to fire."
-          : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
+      tool === "text"
+        ? "Type a message, then<br>put it up here."
+        : tool === "heal"
+          ? "Hold the cane over a hole<br>to heal it."
+          : tool !== "hand"
+            ? "Aim at the tree<br>and hold to fire."
+            : "Drag ornaments onto the tree —<br>or just tap one to hang it.";
     // Over a tree that is already shot up, the hint is only in the way.
-    const { placed = [] } = this.state;
-    this.emptyHint.style.display = placed.length || (tool !== "hand" && this.holes.length) ? "none" : "block";
+    const { placed = [], messages = [] } = this.state;
+    const covered =
+      placed.length || messages.length || this.preview.style.display !== "none" || (tool !== "hand" && this.holes.length);
+    this.emptyHint.style.display = covered ? "none" : "block";
 
     // Keeps the sound button honest: it can turn into "No sound" the first
     // time the browser refuses to play.
@@ -2817,6 +3018,11 @@ class App {
     const x = fx * 100;
     const y = fy * 100;
 
+    const message = this.messageAt(fx, fy, rect);
+    if (message) {
+      this.shootMessage(message, to, face, { x: round4(fx), y: round4(fy), message: message.id });
+      return;
+    }
     const ornament = this.ornamentAt(x, y);
     if (ornament) {
       this.knockOff(ornament, face);
@@ -2855,7 +3061,11 @@ class App {
 
   // Somebody else's bullet lands. The holes it made come with the server's
   // state; here it only splinters, shakes and knocks.
-  bulletLanded(to, face, { hit, knocked }) {
+  bulletLanded(to, face, { hit, knocked, message }) {
+    if (message) {
+      this.messageHit(message, to, face);
+      return;
+    }
     if (knocked) {
       const item = this.state.placed.find((p) => p.id === knocked);
       if (item) this.knockOff(item, face);
@@ -2991,6 +3201,254 @@ class App {
         { duration: 500 + Math.random() * 400, easing: "ease-out" }
       ).onfinish = () => s.remove();
     }
+  }
+
+  // --- Text: putting a message up ------------------------------------------
+
+  textWait() {
+    return Math.max(0, this.text.readyAt - Date.now());
+  }
+
+  setTextWait(ms) {
+    this.text.readyAt = Date.now() + (Number(ms) || 0);
+    this.updateText();
+  }
+
+  // What the hint beside the tools says while I hold the text tool.
+  textHint() {
+    if (Date.now() < this.text.problemUntil) return { text: this.text.problem, warn: true };
+    const wait = this.textWait();
+    if (wait) return { text: `You can put up another message in ${clockTime(wait)}`, warn: false };
+    if (!this.textInput.value.trim()) return { text: "Type a message for the tree", warn: false };
+    return { text: "Now press the tree where it should go", warn: false };
+  }
+
+  updateText() {
+    this.textCount.textContent = `${[...this.textInput.value].length}/${MESSAGE_LENGTH}`;
+    this.updateGunState();
+  }
+
+  // Where a message at the pointer would hang, as a fraction of the stage: on the
+  // tree, and far enough from the edges to be seen whole, health bar included.
+  // Null when the pointer is nowhere near the tree.
+  textSpot() {
+    if (!this.pointer || !this.over || this.pointerGone) return null;
+    const r = this.stage.getBoundingClientRect();
+    const spot = snapToTree((this.pointer.x - r.left) / r.width, (this.pointer.y - r.top) / r.height);
+    if (!spot) return null;
+    const w = this.preview.offsetWidth / 2 / r.width + 0.015;
+    const h = this.preview.offsetHeight / 2 / r.height + 0.015;
+    return { x: clamp(spot.x, w, 1 - w), y: clamp(spot.y, h + 0.045, 1 - h) };
+  }
+
+  // The message I am about to put up follows the pointer.
+  tickText() {
+    const t = this.text;
+    const message = this.textInput.value.trim();
+    const here = !!this.pointer && this.over && !this.pointerGone;
+    const on = this.tool === "text" && !!message && (!!t.sending || (here && !this.textWait()));
+    if (on) {
+      this.preview.style.display = "";
+      this.preview.style.setProperty("--color", this.me.color);
+      if (this.preview.firstElementChild.textContent !== message) this.preview.firstElementChild.textContent = message;
+      const r = this.stage.getBoundingClientRect();
+      const spot = t.sending || this.textSpot();
+      this.preview.classList.toggle("nowhere", !spot);
+      const { x, y } = spot || { x: (this.pointer.x - r.left) / r.width, y: (this.pointer.y - r.top) / r.height };
+      this.preview.style.left = `${x * 100}%`;
+      this.preview.style.top = `${y * 100}%`;
+    } else this.preview.style.display = "none";
+
+    if (this.tool !== "text") return;
+    // The hint counts down, but is only touched when it reads differently.
+    const shown = `${this.textHint().text}${on}`;
+    if (shown !== t.shown) {
+      t.shown = shown;
+      this.updateGunState();
+    }
+  }
+
+  hangText() {
+    this.tickText(); // a quick tap may not have shown the preview yet, and its size counts
+    const t = this.text;
+    const message = this.textInput.value.trim();
+    const spot = this.textSpot();
+    if (!message || !spot || t.sending || this.textWait()) return;
+    t.sending = spot;
+    const problem = (text) => {
+      t.sending = null;
+      t.problem = text;
+      t.problemUntil = text ? Date.now() + 5000 : 0;
+      this.updateText();
+    };
+    this.link.call("message", message, round4(spot.x), round4(spot.y)).then(
+      ({ value }) => {
+        this.setTextWait(value.wait);
+        if (value.ok) {
+          // The preview stays until the real one is there to take its place.
+          t.sentId = value.id;
+          this.textSent();
+        } else if (value.reason === "full") problem("The tree is full of messages — shoot one down first");
+        else if (value.reason === "empty") problem("That message has nothing to show");
+        else problem(""); // too soon: the hint already says how long
+      },
+      () => problem("Could not put it up — try again")
+    );
+  }
+
+  // My message has arrived on the tree: the tool is empty again.
+  textSent() {
+    const t = this.text;
+    if (!t.sentId || !this.messages.has(t.sentId)) return;
+    t.sending = t.sentId = null;
+    this.textInput.value = "";
+    this.sounds.clack("magIn");
+    this.updateText();
+  }
+
+  // --- Messages on the tree ------------------------------------------------
+
+  // Brings the messages in line with the state. One that is gone was shot to
+  // pieces, because there is no other way for a message to go.
+  renderMessages(fresh = false) {
+    const list = this.state.messages;
+    const ids = new Set(list.map((m) => m.id));
+    for (const [id, m] of [...this.messages]) {
+      if (ids.has(id)) continue;
+      if (!fresh) this.explode(m);
+      m.el.remove();
+      this.messages.delete(id);
+    }
+    for (const info of list) {
+      let m = this.messages.get(info.id);
+      if (!m) {
+        const e = messageEl(info);
+        e.style.left = `${info.x * 100}%`;
+        e.style.top = `${info.y * 100}%`;
+        this.messagesEl.insertBefore(e, this.preview);
+        m = { el: e, card: e.firstElementChild, bar: e.lastElementChild, color: safeColor(info.color), shownUntil: 0 };
+        this.messages.set(info.id, m);
+        if (!fresh) m.card.animate([{ transform: "scale(1.35)", opacity: 0.4 }, { transform: "none", opacity: 1 }], { duration: 170, easing: "ease-in" });
+      }
+      this.renderHealth(info, m);
+    }
+    this.textSent();
+  }
+
+  // What is left of a message, counting my bullets that are still on their way.
+  renderHealth(info, m) {
+    const left = clamp((info.hp - this.pendingHits.filter((h) => h.id === info.id).length) / MESSAGE_HEALTH, 0, 1);
+    m.bar.firstElementChild.style.width = `${left * 100}%`;
+    m.bar.firstElementChild.style.background = `hsl(${Math.round(left * 120)} 75% 48%)`;
+  }
+
+  hideHealth(m) {
+    m.shownUntil = 0;
+    m.bar.classList.remove("on");
+  }
+
+  // The front-most message at (fx, fy), fractions of the stage. They hang at an
+  // angle, so the point is turned back by as much.
+  messageAt(fx, fy, rect) {
+    return this.state.messages.findLast((info) => {
+      const m = this.messages.get(info.id);
+      if (!m) return false;
+      const a = (-(info.rot || 0) * Math.PI) / 180;
+      const dx = (fx - info.x) * rect.width;
+      const dy = (fy - info.y) * rect.height;
+      return (
+        Math.abs(dx * Math.cos(a) - dy * Math.sin(a)) <= m.el.offsetWidth / 2 &&
+        Math.abs(dx * Math.sin(a) + dy * Math.cos(a)) <= m.el.offsetHeight / 2
+      );
+    });
+  }
+
+  // My bullet hits a message. It stops there: nothing behind it is harmed. Only
+  // whoever is shooting at a message sees its health.
+  shootMessage(info, to, face, shot) {
+    const m = this.messages.get(info.id);
+    const hit = { id: info.id, rev: null };
+    this.pendingHits.push(hit);
+    m.shownUntil = performance.now() + HEALTH_BAR_MS;
+    m.bar.classList.add("on");
+    this.renderHealth(info, m);
+    this.messageHit(info.id, to, face);
+
+    const settle = (rev) => {
+      hit.rev = rev;
+      if (rev !== null && rev > this.rev) return; // until that state is here
+      this.pendingHits = this.pendingHits.filter((h) => h !== hit);
+      const now = this.state.messages.find((x) => x.id === info.id);
+      if (now) this.renderHealth(now, m);
+    };
+    this.link.call("shoot", shot).then(({ rev }) => settle(rev), () => settle(null));
+  }
+
+  // Anybody's bullet hits a message: it jolts, and bits of it fly off.
+  messageHit(id, to, face) {
+    const m = this.messages.get(id);
+    if (!m) return;
+    m.card.animate(
+      [
+        { transform: `translate(${face * 4}px, -1px) rotate(${face * 2.5}deg)` },
+        { transform: `translate(${face * -2}px, 1px) rotate(${face * -1.5}deg)` },
+        { transform: "none" },
+      ],
+      { duration: 130 }
+    );
+    this.sway.speed += face * 45;
+    this.scatter(to.x, to.y, face, 6, [...PAPER, m.color]);
+  }
+
+  // The last bullet: a blast, and the letters fly in all directions.
+  explode(m) {
+    if (document.hidden) return;
+    const r = m.card.getBoundingClientRect();
+    const center = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    const size = Math.max(r.width, r.height) / 200;
+    for (const [cls, from, to, ms] of [["blast", 0.3, 1.5, 380], ["blast ring", 0.2, 2.2, 480]]) {
+      const e = el("div", cls);
+      this.scraps.appendChild(e);
+      e.animate(
+        [
+          { transform: `translate(${center.x}px, ${center.y}px) scale(${size * from})`, opacity: 1 },
+          { transform: `translate(${center.x}px, ${center.y}px) scale(${size * to})`, opacity: 0 },
+        ],
+        { duration: ms, easing: "ease-out" }
+      ).onfinish = () => e.remove();
+    }
+
+    // Away from the middle, with some chance in it.
+    const outward = (x, y, speed) => {
+      const a = Math.atan2(y - center.y, x - center.x) + (Math.random() - 0.5) * 0.9;
+      const v = speed * (0.5 + Math.random() * 0.8);
+      return { x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 180, spin: (Math.random() - 0.5) * 1400 };
+    };
+    const node = m.card.firstChild;
+    const range = document.createRange();
+    let at = 0;
+    const letters = window.Intl && Intl.Segmenter ? [...new Intl.Segmenter().segment(node.data)].map((g) => g.segment) : [...node.data];
+    for (const letter of letters) {
+      range.setStart(node, at);
+      range.setEnd(node, (at += letter.length));
+      const b = range.getBoundingClientRect();
+      if (!letter.trim() || !b.width) continue;
+      const fly = outward(b.left + b.width / 2, b.top + b.height / 2, 420);
+      fling(this.scraps, { ...fly, x: b.left, y: b.top, ms: 800 + Math.random() * 500, width: b.width, height: b.height * 0.85, color: "#fff8e7", text: letter });
+    }
+    for (let i = 0; i < 36; i++) {
+      const fly = outward(r.left + Math.random() * r.width, r.top + Math.random() * r.height, 520);
+      fling(this.scraps, {
+        ...fly,
+        ms: 550 + Math.random() * 500,
+        width: 4 + Math.random() * 7,
+        height: 4 + Math.random() * 9,
+        color: [...PAPER, m.color, m.color][Math.floor(Math.random() * 5)],
+      });
+    }
+    this.sway.speed += (Math.random() < 0.5 ? -1 : 1) * 240;
+    this.sway.rattle = 1;
+    this.sounds.boom(m.shownUntil ? 1 : REMOTE_LEVEL);
   }
 
   // --- Holes -------------------------------------------------------------
